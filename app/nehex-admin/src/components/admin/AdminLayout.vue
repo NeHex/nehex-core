@@ -714,6 +714,7 @@ function unregisterMediaQueryListener(query: MediaQueryList): void {
   min-height: 100vh;
   display: grid;
   grid-template-columns: 244px minmax(0, 1fr);
+  align-items: start;
   background: var(--layout-bg);
 }
 
@@ -781,12 +782,22 @@ function unregisterMediaQueryListener(query: MediaQueryList): void {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  max-height: 100vh;
+  overflow-y: auto;
   padding: 18px 14px 14px;
   border-right: 1px solid var(--border-color);
   background: linear-gradient(180deg, var(--panel-gradient-start) 0%, var(--panel-gradient-end) 100%);
 }
 
 .sub-sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  max-height: 100vh;
+  overflow-y: auto;
   padding: 18px 14px 14px;
   border-right: 1px solid var(--border-color);
   background: linear-gradient(180deg, var(--sub-panel-gradient-start) 0%, var(--sub-panel-gradient-end) 100%);
