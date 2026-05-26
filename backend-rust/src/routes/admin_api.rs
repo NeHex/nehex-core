@@ -1,5 +1,6 @@
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     routing::{delete, get, post, put},
 };
 
@@ -8,6 +9,9 @@ use crate::routes::{
     admin_friends, admin_mail, admin_media, admin_settings,
 };
 use crate::state::AppState;
+
+const IMAGE_UPLOAD_BODY_LIMIT_BYTES: usize = 25 * 1024 * 1024;
+const BACKUP_UPLOAD_BODY_LIMIT_BYTES: usize = 550 * 1024 * 1024;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -113,7 +117,8 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/media/images/upload",
-            post(admin_media::admin_upload_media_image),
+            post(admin_media::admin_upload_media_image)
+                .layer(DefaultBodyLimit::max(IMAGE_UPLOAD_BODY_LIMIT_BYTES)),
         )
         .route(
             "/media/images/move",
@@ -125,7 +130,8 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/storage/upload",
-            post(admin_media::admin_upload_storage_image),
+            post(admin_media::admin_upload_storage_image)
+                .layer(DefaultBodyLimit::max(IMAGE_UPLOAD_BODY_LIMIT_BYTES)),
         )
         .route(
             "/settings",
@@ -175,7 +181,8 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/backups/upload-restore",
-            post(admin_backup::admin_upload_and_restore_backup),
+            post(admin_backup::admin_upload_and_restore_backup)
+                .layer(DefaultBodyLimit::max(BACKUP_UPLOAD_BODY_LIMIT_BYTES)),
         )
         .route(
             "/backups/{filename}",
