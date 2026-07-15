@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, Method, header},
     response::{IntoResponse, Response},
 };
@@ -219,8 +219,21 @@ pub async fn admin_install(
 pub async fn admin_login(
     State(state): State<AppState>,
     headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<std::net::SocketAddr>,
     Json(payload): Json<AdminLoginRequest>,
 ) -> AppResult<Response> {
+    let account = payload.account.trim().to_string();
+    let source = login_source(&state, &headers, remote_addr);
+    let account_key = format!(
+        "account:{}",
+        hex::encode(Sha256::digest(account.as_bytes()))
+    );
+    let source_key = format!(
+        "source:{}",
+        hex::encode(Sha256::digest(source.as_bytes()))
+    );
+    check_login_rate_limit(&state, &account_key, &source_key).await?;
+
     let install_status = get_install_status(&state).await.map_err(|error| {
         AppError::ServiceUnavailable(format!("System database is unavailable: {error}"))
     })?;
@@ -238,9 +251,9 @@ pub async fn admin_login(
         ));
     }
 
-    let account = payload.account.trim().to_string();
     let password = payload.password.trim().to_string();
     if account.is_empty() || password.is_empty() {
+        record_login_failure(&state, &account_key, &source_key).await;
         return Err(AppError::Unauthorized(
             "Invalid admin credentials".to_string(),
         ));
@@ -249,10 +262,13 @@ pub async fn admin_login(
     let (password_matched, should_upgrade_hash) =
         verify_admin_password(&password, &expected_password_hash);
     if account != expected_account || !password_matched {
+        record_login_failure(&state, &account_key, &source_key).await;
         return Err(AppError::Unauthorized(
             "Invalid admin credentials".to_string(),
         ));
     }
+
+    clear_login_failures(&state, &account_key, &source_key).await;
 
     if should_upgrade_hash {
         let upgraded_hash = hash_admin_password(&password, ADMIN_PASSWORD_ITERATIONS);
@@ -323,6 +339,60 @@ pub async fn admin_login(
     append_set_cookie(&mut response, admin_cookie);
     append_set_cookie(&mut response, marker_cookie);
     Ok(response)
+}
+
+async fn check_login_rate_limit(
+    state: &AppState,
+    account_key: &str,
+    source_key: &str,
+) -> AppResult<()> {
+    for key in [account_key, source_key] {
+        if let Err(retry_after) = state.login_rate_limiter.check(key).await {
+            return Err(AppError::TooManyRequests(format!(
+                "Too many login attempts. Retry after {retry_after} seconds."
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn record_login_failure(state: &AppState, account_key: &str, source_key: &str) {
+    let _ = state.login_rate_limiter.record_failure(account_key).await;
+    let _ = state.login_rate_limiter.record_failure(source_key).await;
+}
+
+async fn clear_login_failures(state: &AppState, account_key: &str, source_key: &str) {
+    state.login_rate_limiter.clear(account_key).await;
+    state.login_rate_limiter.clear(source_key).await;
+}
+
+fn login_source(
+    state: &AppState,
+    headers: &HeaderMap,
+    remote_addr: std::net::SocketAddr,
+) -> String {
+    if state.settings.trust_proxy_headers {
+        if let Some(value) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+        {
+            if let Some(first) = value
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return first.chars().take(128).collect();
+            }
+        }
+        if let Some(value) = headers.get("x-real-ip").and_then(|value| value.to_str().ok()) {
+            if !value.trim().is_empty() {
+                return value.trim().chars().take(128).collect();
+            }
+        }
+    }
+
+    remote_addr.ip().to_string()
 }
 
 pub async fn admin_me(

@@ -14,9 +14,41 @@ use crate::{
 };
 
 pub fn check_admin_secret_safety(settings: &Settings) -> AppResult<()> {
-    if settings.admin_api_secret.trim() == "please-change-me" && !settings.is_dev_env() {
+    if !settings.is_dev_env()
+        && (settings.admin_api_secret.trim().len() < 32
+            || matches!(
+                settings.admin_api_secret.trim(),
+                "please-change-me"
+                    | "replace-with-a-random-32-byte-secret"
+                    | "change-me"
+            ))
+    {
         return Err(AppError::internal(
-            "Unsafe default ADMIN_API_SECRET is not allowed outside development environments.",
+            "ADMIN_API_SECRET must be a non-default secret of at least 32 characters outside development environments.",
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_production_settings(settings: &Settings) -> AppResult<()> {
+    if settings.is_dev_env() {
+        return Ok(());
+    }
+
+    if settings.db_url.trim().is_empty()
+        && (settings.db_password.trim().is_empty()
+            || matches!(
+                settings.db_password.trim(),
+                "change-me" | "please-change-me" | "replace-with-a-strong-database-password"
+            ))
+    {
+        return Err(AppError::internal(
+            "DB_PASSWORD must be explicitly configured outside development environments.",
+        ));
+    }
+    if settings.admin_api_client_id.trim().is_empty() {
+        return Err(AppError::internal(
+            "ADMIN_API_CLIENT_ID must not be empty outside development environments.",
         ));
     }
     Ok(())

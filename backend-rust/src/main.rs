@@ -2,6 +2,7 @@ mod cache;
 mod config;
 mod error;
 mod log_buffer;
+mod rate_limit;
 mod routes;
 mod startup;
 mod state;
@@ -25,7 +26,7 @@ use tower_http::{
     cors::{AllowHeaders, AllowMethods, Any, CorsLayer},
     trace::TraceLayer,
 };
-use tracing::{info, warn};
+use tracing::{Instrument, info, info_span, warn};
 use tracing_subscriber::{EnvFilter, fmt, fmt::writer::MakeWriterExt};
 
 const X_ROBOTS_TAG_HEADER_NAME: &str = "x-robots-tag";
@@ -49,6 +50,7 @@ async fn run() -> AppResult<()> {
     let paths = Arc::new(state::ProjectPaths::discover());
 
     startup::check_admin_secret_safety(&settings)?;
+    startup::check_production_settings(&settings)?;
     startup::ensure_admin_frontend(&settings, &paths)?;
     startup::wait_for_database_ready(&settings).await?;
     let db_pool = startup::create_db_pool(&settings).await?;
@@ -75,6 +77,11 @@ async fn run() -> AppResult<()> {
         admin_index_cache: Arc::new(RwLock::new(None)),
         admin_path_cache: Arc::new(RwLock::new(None)),
         runtime_cache,
+        login_rate_limiter: Arc::new(rate_limit::LoginRateLimiter::new(
+            settings.login_max_failures,
+            settings.login_failure_window_seconds,
+            settings.login_block_seconds,
+        )),
         online_presence_hub: Arc::new(routes::ws_online::OnlinePresenceHub::new()),
         content_updates_hub: Arc::new(routes::ws_content_updates::ContentUpdatesHub::new()),
     };
@@ -96,6 +103,7 @@ async fn run() -> AppResult<()> {
         .nest("/admin-api", admin_api_router)
         .fallback(routes::admin_static::fallback_handler)
         .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(append_request_id_and_security_headers))
         .layer(cors_layer)
         .with_state(state);
 
@@ -109,7 +117,10 @@ async fn run() -> AppResult<()> {
         .await
         .map_err(|error| AppError::internal(format!("Failed to bind {bind_addr}: {error}")))?;
 
-    axum::serve(listener, app)
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
         .await
         .map_err(|error| AppError::internal(format!("HTTP server exited unexpectedly: {error}")))?;
 
@@ -123,6 +134,78 @@ async fn append_admin_noindex_header(request: Request, next: Next) -> Response {
         HeaderValue::from_static(ADMIN_NOINDEX_HEADER_VALUE),
     );
     response
+}
+
+const REQUEST_ID_HEADER_NAME: &str = "x-request-id";
+const MAX_REQUEST_ID_LENGTH: usize = 128;
+
+async fn append_request_id_and_security_headers(
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let request_id = request
+        .headers()
+        .get(REQUEST_ID_HEADER_NAME)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= MAX_REQUEST_ID_LENGTH
+                && value.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(generate_request_id);
+
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        request.headers_mut().insert(
+            HeaderName::from_static(REQUEST_ID_HEADER_NAME),
+            value,
+        );
+    }
+
+    let span = info_span!(
+        "http_request",
+        request_id = %request_id,
+        method = %request.method(),
+        path = %request.uri().path()
+    );
+    let mut response = next.run(request).instrument(span).await;
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(
+            HeaderName::from_static(REQUEST_ID_HEADER_NAME),
+            value,
+        );
+    }
+    response.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), geolocation=(), microphone=()"),
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ),
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    response
+}
+
+fn generate_request_id() -> String {
+    use rand::RngCore;
+
+    let mut bytes = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
 }
 
 fn build_cors_layer(settings: &Settings) -> CorsLayer {

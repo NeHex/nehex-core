@@ -10,6 +10,7 @@ use tokio::sync::RwLock;
 use crate::{
     cache::RuntimeCache,
     config::Settings,
+    rate_limit::LoginRateLimiter,
     routes::{ws_content_updates::ContentUpdatesHub, ws_online::OnlinePresenceHub},
 };
 
@@ -21,6 +22,7 @@ pub struct AppState {
     pub admin_index_cache: Arc<RwLock<Option<AdminIndexTemplateCache>>>,
     pub admin_path_cache: Arc<RwLock<Option<AdminPathCache>>>,
     pub runtime_cache: Arc<RuntimeCache>,
+    pub login_rate_limiter: Arc<LoginRateLimiter>,
     pub online_presence_hub: Arc<OnlinePresenceHub>,
     pub content_updates_hub: Arc<ContentUpdatesHub>,
 }
