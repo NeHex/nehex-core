@@ -40,7 +40,7 @@ services:
     environment:
       POSTGRES_DB: ${DB_NAME:-nehex_dtbs}
       POSTGRES_USER: ${DB_USER:-nehex_dtbs}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-change-me}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be explicitly configured}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - nehex-core-postgres-data:/var/lib/postgresql/data
