@@ -413,7 +413,7 @@ const sections: SectionMeta[] = [
     key: 'movie',
     label: '电影',
     icon: 'mdi-movie-open-outline',
-    description: '管理 Kuma 电影相关配置（待实现）。',
+    description: '管理 Kuma 电影相关配置。',
   },
   {
     key: 'music',
