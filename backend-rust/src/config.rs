@@ -12,6 +12,7 @@ pub struct Settings {
     pub admin_api_secret: String,
     pub admin_api_client_id: String,
     pub admin_api_token_ttl_seconds: i64,
+    pub admin_developer_cli_enabled: bool,
     pub login_max_failures: usize,
     pub login_failure_window_seconds: u64,
     pub login_block_seconds: u64,
@@ -56,10 +57,12 @@ impl Settings {
             .filter(|item| !item.is_empty())
             .collect::<Vec<_>>();
 
+        let app_env = env_string("APP_ENV", "dev");
+
         Self {
             app_name: env_string("APP_NAME", "NeHex Core API"),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            app_env: env_string("APP_ENV", "dev"),
+            app_env: app_env.clone(),
             app_port: env_u16("APP_PORT", 7878),
             cors_allow_origins,
             cors_allow_credentials: env_bool("CORS_ALLOW_CREDENTIALS", true),
@@ -70,6 +73,10 @@ impl Settings {
             admin_api_secret: env_string("ADMIN_API_SECRET", "please-change-me"),
             admin_api_client_id: env_string("ADMIN_API_CLIENT_ID", "nehex-vuetify-admin"),
             admin_api_token_ttl_seconds: env_i64("ADMIN_API_TOKEN_TTL_SECONDS", 43200),
+            admin_developer_cli_enabled: env_bool(
+                "ADMIN_DEVELOPER_CLI_ENABLED",
+                default_developer_cli_enabled(&app_env),
+            ),
             login_max_failures: env_usize("LOGIN_MAX_FAILURES", 5),
             login_failure_window_seconds: env_u64("LOGIN_FAILURE_WINDOW_SECONDS", 300),
             login_block_seconds: env_u64("LOGIN_BLOCK_SECONDS", 900),
@@ -120,11 +127,19 @@ impl Settings {
     }
 
     pub fn is_dev_env(&self) -> bool {
-        matches!(
-            self.app_env.trim().to_lowercase().as_str(),
-            "dev" | "development" | "local" | "test"
-        )
+        is_dev_env_name(&self.app_env)
     }
+}
+
+fn is_dev_env_name(value: &str) -> bool {
+    matches!(
+        value.trim().to_lowercase().as_str(),
+        "dev" | "development" | "local" | "test"
+    )
+}
+
+fn default_developer_cli_enabled(app_env: &str) -> bool {
+    is_dev_env_name(app_env)
 }
 
 pub fn normalize_admin_manager_web_path(value: Option<&str>, fallback: &str) -> String {
@@ -235,4 +250,26 @@ fn url_encode(value: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_developer_cli_enabled, is_dev_env_name};
+
+    #[test]
+    fn recognizes_development_environment_names() {
+        assert!(is_dev_env_name("dev"));
+        assert!(is_dev_env_name(" Development "));
+        assert!(is_dev_env_name("LOCAL"));
+        assert!(is_dev_env_name("test"));
+        assert!(!is_dev_env_name("prod"));
+    }
+
+    #[test]
+    fn developer_cli_is_disabled_by_default_outside_development() {
+        assert!(default_developer_cli_enabled("dev"));
+        assert!(default_developer_cli_enabled("test"));
+        assert!(!default_developer_cli_enabled("prod"));
+        assert!(!default_developer_cli_enabled("production"));
+    }
 }

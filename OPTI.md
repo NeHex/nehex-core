@@ -20,7 +20,9 @@
 
 ### 未完成验证
 
-- [?] 当前环境没有 `cargo`，尚未执行 `cargo check --locked`、`cargo test --locked` 和 Clippy。
+- [x] 已通过 Docker Rust builder 执行 `cargo check --locked` 和 `cargo test --locked`，24 个测试全部通过；本机仍未安装 `cargo`。
+- [?] 全仓 `cargo fmt --check` 仍受既有文件格式差异影响，新增代码已按 rustfmt 输出对齐；尚未执行 Clippy。
+- [?] `cargo clippy --locked --all-targets --all-features -- -D warnings` 发现 29 个既有 lint 问题，分布在缓存、认证、邮件、静态资源等旧代码，待独立清理。
 - [?] 尚未连接真实 PostgreSQL、Redis、SMTP、对象存储执行集成测试。
 - [?] 尚未进行浏览器级登录、上传、备份恢复、WebSocket 和移动端回归测试。
 - [?] 尚未进行并发压测、慢查询分析和大文件恢复测试。
@@ -74,10 +76,11 @@
 
 ### 2.3 开发者命令和高危管理能力
 
-- [ ] 对 `/admin-api/developer/cli/execute` 做最小权限隔离和二次确认。
+- [-] 对 `/admin-api/developer/cli/execute` 做最小权限隔离和二次确认。
   - 依据：`backend-rust/src/routes/admin_developer.rs:66`。
-  - 建议：生产默认关闭；独立环境变量启用；按命令建立 allowlist；高危操作使用一次性确认 token；记录操作者、来源 IP、命令摘要和结果。
-  - 验收：生产默认不可调用；参数不能注入 shell；每次调用有审计记录；超时能杀死子进程。
+  - 当前：生产默认关闭，可通过 `ADMIN_DEVELOPER_CLI_ENABLED=true` 显式启用；保留 Docker/PostgreSQL 只读命令白名单、超时和输出限制，并记录账号、引擎、命令长度、退出码和耗时。
+  - 待完成：高危操作一次性确认 token、来源 IP 审计字段和独立 RBAC 权限。
+  - 验收：已覆盖生产默认关闭、命令白名单和 SQL 写操作拒绝测试；仍需真实部署人工验收。
 
 - [ ] 重新审查 PostgreSQL read-only SQL 检查。
   - 依据：`normalize_read_only_sql` 主要依赖字符串前缀和关键字过滤。
@@ -85,14 +88,16 @@
   - 建议：使用只读数据库账号和 `SET TRANSACTION READ ONLY`；限制超时、行数、结果字节数；必要时使用 SQL parser。
   - 验收：即使过滤器失效，数据库账号也不能写入、DDL、COPY 或调用危险函数。
 
-- [ ] 为备份恢复增加锁、确认和失败回滚。
+- [-] 为备份恢复增加锁、确认和失败回滚。
   - 依据：`backend-rust/src/routes/admin_backup.rs` 提供创建、上传、下载、删除和恢复。
-  - 建议：同一时间只允许一个恢复任务；恢复前生成保护性快照；记录任务状态；失败保留现场并可重试。
-  - 验收：并发恢复被拒绝；失败不会留下半成品数据库或存储。
+  - 当前：已增加进程内恢复互斥锁和覆盖确认；失败会清理临时恢复目录。
+  - 待完成：恢复前保护性快照、持久化任务状态和跨实例锁。
+  - 验收：并发恢复锁和路径清理已有代码覆盖；真实数据库/存储恢复仍需演练。
 
-- [ ] 验证归档解压资源防护。
-  - 建议：限制压缩包大小、文件数量、单文件大小、解压总大小、路径深度和压缩比；临时目录校验通过后原子替换。
-  - 验收：压缩炸弹、超深路径、符号链接和目录穿越均被拒绝。
+- [-] 验证归档解压资源防护。
+  - 当前：已限制上传大小、条目数、文件数、单文件大小、解压总大小、路径深度、组件长度、重复路径，并拒绝符号链接等非普通文件。
+  - 待完成：压缩比限制、临时目录校验通过后的原子替换和真实压缩炸弹测试。
+  - 验收：目录穿越、超深路径和超长组件已有单元测试；完整归档攻击样本仍需验证。
 
 ### 2.4 上传和公开文件安全
 
@@ -424,5 +429,6 @@ git diff --check
 | 2026-07-14 | 前端生产构建 | 通过 | `vite build` |
 | 2026-07-14 | Git 空白检查 | 通过 | `git diff --check` |
 | 2026-07-14 | Rust release 编译 | 通过 | Docker `backend-builder` 执行 `cargo build --release --locked` |
-| 2026-07-14 | Rust 单元测试/Clippy | 未执行 | 仍需在 Docker builder 或 CI 中执行 |
+| 2026-07-14 | Rust 单元测试/Clippy | 单元测试通过，Clippy 未执行 | Docker Rust builder 执行 `cargo test --locked`，24 个测试通过 |
+| 2026-07-15 | P0 安全加固回归 | 通过 | Developer CLI 默认关闭、备份恢复互斥和归档资源边界已实现；`cargo check --locked`、`cargo test --locked` 通过 |
 | 2026-07-14 | Compose 配置检查 | 通过 | `docker compose config` |

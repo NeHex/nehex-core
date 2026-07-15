@@ -5,7 +5,7 @@ use std::{
 };
 
 use sqlx::PgPool;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     cache::RuntimeCache,
@@ -23,6 +23,7 @@ pub struct AppState {
     pub admin_path_cache: Arc<RwLock<Option<AdminPathCache>>>,
     pub runtime_cache: Arc<RuntimeCache>,
     pub login_rate_limiter: Arc<LoginRateLimiter>,
+    pub backup_restore_lock: Arc<Mutex<()>>,
     pub online_presence_hub: Arc<OnlinePresenceHub>,
     pub content_updates_hub: Arc<ContentUpdatesHub>,
 }

@@ -11,6 +11,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tokio::{process::Command, time::timeout};
+use tracing::info;
 
 use crate::{
     error::{AppError, AppResult},
@@ -69,7 +70,12 @@ pub async fn admin_execute_developer_cli(
     headers: HeaderMap,
     Json(payload): Json<AdminDeveloperCliExecuteRequest>,
 ) -> AppResult<Json<AdminDeveloperCliExecuteResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    if !state.settings.admin_developer_cli_enabled {
+        return Err(AppError::Forbidden(
+            "Developer CLI is disabled by server configuration".to_string(),
+        ));
+    }
 
     let engine = payload.engine.trim().to_lowercase();
     let command = payload.command.trim().to_string();
@@ -88,6 +94,16 @@ pub async fn admin_execute_developer_cli(
         }
     };
     let duration_ms = started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    info!(
+        target: "security_audit",
+        account = %principal.account,
+        action = "developer_cli",
+        engine = %engine,
+        command_len = command.len(),
+        exit_code = result.exit_code,
+        duration_ms,
+        "developer CLI command completed"
+    );
 
     Ok(Json(AdminDeveloperCliExecuteResponse {
         data: AdminDeveloperCliExecuteData {
@@ -561,4 +577,27 @@ fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
         .join("\n");
 
     format!("{header_line}\n{separator}\n{body}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_docker_args, normalize_read_only_sql, parse_cli_args};
+
+    #[test]
+    fn docker_commands_are_limited_to_read_only_operations() {
+        assert!(normalize_docker_args(parse_cli_args("ps").unwrap()).is_ok());
+        assert!(normalize_docker_args(parse_cli_args("compose logs backend").unwrap()).is_ok());
+        assert!(normalize_docker_args(parse_cli_args("rm backend").unwrap()).is_err());
+        assert!(normalize_docker_args(parse_cli_args("compose up backend").unwrap()).is_err());
+    }
+
+    #[test]
+    fn read_only_sql_rejects_multiple_statements_and_write_keywords() {
+        assert!(normalize_read_only_sql("SELECT 1").is_ok());
+        assert!(normalize_read_only_sql("SELECT 1; SELECT 2").is_err());
+        assert!(
+            normalize_read_only_sql("WITH x AS (DELETE FROM settings RETURNING *) SELECT * FROM x")
+                .is_err()
+        );
+    }
 }

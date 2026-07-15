@@ -33,6 +33,11 @@ const BACKUP_ROOT_DIR: &str = "backups";
 const BACKUP_TMP_DIR: &str = ".tmp";
 const MAX_BACKUP_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 const MAX_BACKUP_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_BACKUP_EXTRACT_ENTRIES: u64 = 100_000;
+const MAX_BACKUP_EXTRACT_FILES: u64 = 50_000;
+const MAX_BACKUP_EXTRACT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_BACKUP_PATH_DEPTH: usize = 32;
+const MAX_BACKUP_PATH_COMPONENT_BYTES: usize = 255;
 const DEFAULT_LOCAL_STORAGE_ROOT: &str = "storage";
 
 static BACKUP_FILENAME_RE: Lazy<Regex> = Lazy::new(|| {
@@ -385,6 +390,11 @@ async fn save_uploaded_backup(
             "备份文件不能超过 512MB".to_string(),
         ));
     }
+    if content.len() < 2 || content[..2] != [0x1f, 0x8b] {
+        return Err(AppError::Unprocessable(
+            "上传文件不是有效的 gzip 备份压缩包".to_string(),
+        ));
+    }
 
     let filename = build_backup_filename();
     let path = backup_root(state).join(filename);
@@ -416,6 +426,11 @@ async fn restore_admin_backup(
             "恢复操作需要确认覆盖现有数据".to_string(),
         ));
     }
+
+    let _restore_guard = state
+        .backup_restore_lock
+        .try_lock()
+        .map_err(|_| AppError::Conflict("已有备份恢复任务正在执行".to_string()))?;
 
     let backup_path = get_admin_backup_file_path(state, filename).await?;
     let tmp_root = backup_tmp_root(state).join(format!("restore-{}", random_hex(8)));
@@ -777,11 +792,21 @@ fn extract_backup_archive_safely(archive_path: &StdPath, dest_root: &StdPath) ->
     let mut archive = Archive::new(decoder);
 
     let mut total_extract_bytes: u64 = 0;
+    let mut entry_count: u64 = 0;
+    let mut file_count: u64 = 0;
+    let mut extracted_paths = HashSet::new();
     let entries = archive.entries().map_err(|error| {
         AppError::Unprocessable(format!("备份文件格式错误，必须是 tar.gz 压缩包: {error}"))
     })?;
 
     for item in entries {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > MAX_BACKUP_EXTRACT_ENTRIES {
+            return Err(AppError::Unprocessable(
+                "备份压缩包条目数量超过限制".to_string(),
+            ));
+        }
+
         let mut entry = item.map_err(|error| {
             AppError::Unprocessable(format!("备份文件格式错误，必须是 tar.gz 压缩包: {error}"))
         })?;
@@ -790,6 +815,11 @@ fn extract_backup_archive_safely(archive_path: &StdPath, dest_root: &StdPath) ->
             .path()
             .map_err(|error| AppError::Unprocessable(format!("备份压缩包路径无效: {error}")))?;
         let relative = sanitize_archive_path(&raw_path)?;
+        if !extracted_paths.insert(relative.clone()) {
+            return Err(AppError::Unprocessable(
+                "备份压缩包包含重复路径".to_string(),
+            ));
+        }
 
         let target = dest_root.join(&relative);
         if !is_path_within_root(&target, dest_root) {
@@ -815,6 +845,17 @@ fn extract_backup_archive_safely(archive_path: &StdPath, dest_root: &StdPath) ->
             .header()
             .size()
             .map_err(|error| AppError::Unprocessable(format!("备份压缩包条目尺寸无效: {error}")))?;
+        file_count = file_count.saturating_add(1);
+        if file_count > MAX_BACKUP_EXTRACT_FILES {
+            return Err(AppError::Unprocessable(
+                "备份压缩包文件数量超过限制".to_string(),
+            ));
+        }
+        if file_size > MAX_BACKUP_EXTRACT_FILE_BYTES {
+            return Err(AppError::Unprocessable(
+                "备份压缩包包含单文件过大的条目".to_string(),
+            ));
+        }
         total_extract_bytes = total_extract_bytes.saturating_add(file_size);
         if total_extract_bytes > MAX_BACKUP_EXTRACT_BYTES {
             return Err(AppError::Unprocessable(
@@ -972,10 +1013,19 @@ fn normalize_path_for_compare(path: &StdPath) -> PathBuf {
 
 fn sanitize_archive_path(path: &StdPath) -> AppResult<PathBuf> {
     let mut safe = PathBuf::new();
+    let mut depth = 0;
 
     for component in path.components() {
         match component {
-            Component::Normal(part) => safe.push(part),
+            Component::Normal(part) => {
+                depth += 1;
+                if depth > MAX_BACKUP_PATH_DEPTH || part.len() > MAX_BACKUP_PATH_COMPONENT_BYTES {
+                    return Err(AppError::Unprocessable(
+                        "备份压缩包路径层级或组件长度超过限制".to_string(),
+                    ));
+                }
+                safe.push(part)
+            }
             Component::CurDir => {}
             Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
                 return Err(AppError::Unprocessable(
@@ -1066,4 +1116,27 @@ fn quote_ident(name: &str) -> String {
 fn system_time_to_naive_datetime(value: SystemTime) -> NaiveDateTime {
     let date_time: DateTime<Utc> = value.into();
     date_time.naive_utc()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::sanitize_archive_path;
+
+    #[test]
+    fn archive_paths_reject_traversal_and_excessive_depth() {
+        assert!(sanitize_archive_path(Path::new("snapshot/../outside")).is_err());
+        let mut deep_path = std::path::PathBuf::from("snapshot");
+        for _ in 0..32 {
+            deep_path.push("nested");
+        }
+        assert!(sanitize_archive_path(&deep_path).is_err());
+    }
+
+    #[test]
+    fn archive_paths_reject_overlong_components() {
+        let component = "a".repeat(256);
+        assert!(sanitize_archive_path(Path::new(&format!("snapshot/{component}"))).is_err());
+    }
 }

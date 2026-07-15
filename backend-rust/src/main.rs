@@ -82,6 +82,7 @@ async fn run() -> AppResult<()> {
             settings.login_failure_window_seconds,
             settings.login_block_seconds,
         )),
+        backup_restore_lock: Arc::new(tokio::sync::Mutex::new(())),
         online_presence_hub: Arc::new(routes::ws_online::OnlinePresenceHub::new()),
         content_updates_hub: Arc::new(routes::ws_content_updates::ContentUpdatesHub::new()),
     };
