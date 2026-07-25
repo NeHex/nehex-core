@@ -18,5 +18,9 @@ export function toRouterBase(path: string): string {
 }
 
 export function getAdminBasePath(): string {
-  return normalizeBasePath(window.__NEHEX_ADMIN_BASE__ || import.meta.env.BASE_URL)
+  const configuredBase = document
+    .querySelector<HTMLMetaElement>('meta[name="nehex-admin-base"]')
+    ?.content
+
+  return normalizeBasePath(configuredBase || import.meta.env.BASE_URL)
 }
