@@ -85,7 +85,7 @@ pub async fn admin_dashboard_overview(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<DashboardResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     if let Some(cached) = state
         .runtime_cache
         .get::<DashboardData>(DASHBOARD_CACHE_KEY)
@@ -265,7 +265,7 @@ fn bucket_index(spec: &PeriodSpec, timestamp: NaiveDateTime) -> Option<usize> {
     let index = match spec.unit {
         Unit::Hour => {
             let delta = timestamp - spec.start;
-            (delta.num_seconds() / 3600) as i64
+            delta.num_seconds() / 3600
         }
         Unit::Day => (timestamp.date() - spec.start.date()).num_days(),
         Unit::Month => {

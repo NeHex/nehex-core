@@ -6,6 +6,8 @@ use axum::{
 use serde::Serialize;
 use tracing::error;
 
+use crate::request_context;
+
 pub type AppResult<T> = Result<T, AppError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -38,35 +40,63 @@ impl AppError {
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::NotFound(message.into())
     }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::ServiceUnavailable(_) | Self::Internal(_))
+    }
 }
 
 #[derive(Serialize)]
 struct ErrorPayload {
-    detail: String,
+    code: &'static str,
+    message: String,
+    details: Option<serde_json::Value>,
+    request_id: String,
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, detail) = match self {
-            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
-            Self::Unprocessable(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
-            Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
-            Self::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message),
-            Self::Forbidden(message) => (StatusCode::FORBIDDEN, message),
-            Self::Conflict(message) => (StatusCode::CONFLICT, message),
-            Self::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
-            Self::ServiceUnavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
+        let (status, code, message) = match self {
+            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message),
+            Self::Unprocessable(message) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unprocessable_entity",
+                message,
+            ),
+            Self::NotFound(message) => (StatusCode::NOT_FOUND, "not_found", message),
+            Self::Unauthorized(message) => (StatusCode::UNAUTHORIZED, "unauthorized", message),
+            Self::Forbidden(message) => (StatusCode::FORBIDDEN, "forbidden", message),
+            Self::Conflict(message) => (StatusCode::CONFLICT, "conflict", message),
+            Self::TooManyRequests(message) => {
+                (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", message)
+            }
+            Self::ServiceUnavailable(message) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                message,
+            ),
             Self::Internal(message) => {
                 error!("internal error: {message}");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
                     "Internal server error".to_string(),
                 )
             }
         };
 
-        let payload = ErrorPayload { detail };
-        (status, Json(payload)).into_response()
+        tracing::Span::current().record("error_code", code);
+        let payload = ErrorPayload {
+            code,
+            message,
+            details: None,
+            request_id: request_context::request_id(),
+        };
+        let mut response = (status, Json(payload)).into_response();
+        if let Ok(value) = code.parse() {
+            response.headers_mut().insert("x-error-code", value);
+        }
+        response
     }
 }
 

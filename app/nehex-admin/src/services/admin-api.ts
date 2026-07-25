@@ -3,6 +3,7 @@ export const ADMIN_API_CLIENT_ID = 'nehex-vuetify-admin'
 type AdminLoginResponse = {
   data?: {
     account?: unknown
+    role?: unknown
     expires_at?: unknown
   }
 }
@@ -10,12 +11,14 @@ type AdminLoginResponse = {
 type AdminSessionResponse = {
   data?: {
     account?: unknown
+    role?: unknown
     expires_at?: unknown
   }
 }
 
 export type AdminSession = {
   account: string
+  role: string
   expires_at: string
 }
 
@@ -100,10 +103,14 @@ export async function adminLogin(account: string, password: string): Promise<str
   const normalizedExpiresAt = typeof payload?.data?.expires_at === 'string'
     ? payload.data.expires_at.trim()
     : ''
+  const normalizedRole = typeof payload?.data?.role === 'string'
+    ? payload.data.role.trim()
+    : ''
   const effectiveAccount = normalizedAccount || account.trim()
 
   adminSessionCache = {
     account: effectiveAccount,
+    role: normalizedRole,
     expires_at: normalizedExpiresAt,
   }
   adminSessionPromise = null
@@ -129,13 +136,15 @@ export function resetAdminSessionCache(): void {
 function normalizeAdminSession(payload: AdminSessionResponse): AdminSession {
   const account = typeof payload?.data?.account === 'string' ? payload.data.account.trim() : ''
   const expiresAt = typeof payload?.data?.expires_at === 'string' ? payload.data.expires_at.trim() : ''
+  const role = typeof payload?.data?.role === 'string' ? payload.data.role.trim() : ''
 
-  if (!account) {
+  if (!account || !role) {
     throw new Error('Invalid admin session response')
   }
 
   return {
     account,
+    role,
     expires_at: expiresAt,
   }
 }

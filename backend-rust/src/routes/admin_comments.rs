@@ -7,9 +7,11 @@ use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    api_response::Pagination,
     error::{AppError, AppResult},
     routes::comment_targets,
     state::AppState,
+    text::{normalize_optional_text, normalize_required_text},
 };
 
 use super::{admin_auth, admin_mail, sync_api};
@@ -20,17 +22,10 @@ pub struct AdminActionResponse {
     message: String,
 }
 
-#[derive(Serialize)]
-struct AdminPagination {
-    page: i64,
-    size: i64,
-    total: i64,
-    total_pages: i64,
-}
-
 #[derive(sqlx::FromRow, Serialize, Clone)]
 struct CommentItem {
     id: i64,
+    version: String,
     parent_id: i64,
     target_type: String,
     target_id: i64,
@@ -50,7 +45,7 @@ struct CommentItem {
 #[derive(Serialize)]
 pub struct AdminCommentListResponse {
     data: Vec<CommentItem>,
-    pagination: AdminPagination,
+    pagination: Pagination,
 }
 
 #[derive(Serialize)]
@@ -79,6 +74,7 @@ pub struct AdminCommentCreatePayload {
 
 #[derive(Deserialize)]
 pub struct AdminCommentUpdatePayload {
+    expected_version: Option<String>,
     parent_id: Option<i64>,
     content: Option<String>,
     nickname: Option<String>,
@@ -93,7 +89,7 @@ pub async fn admin_create_comment(
     headers: HeaderMap,
     Json(payload): Json<AdminCommentCreatePayload>,
 ) -> AppResult<Json<AdminCommentDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let parent_id = payload.parent_id.max(0);
     let target_type = normalize_required_text(payload.target_type, "target_type")?.to_lowercase();
@@ -117,6 +113,7 @@ pub async fn admin_create_comment(
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1)
         RETURNING
             id::bigint AS id,
+            xmin::text AS version,
             parent_id::bigint AS parent_id,
             target_type,
             target_id::bigint AS target_id,
@@ -153,7 +150,7 @@ pub async fn admin_create_comment(
         content: item.content.clone(),
         create_time: item.create_time,
     };
-    admin_mail::spawn_comment_notification_mails(state.clone(), notice_comment);
+    admin_mail::spawn_comment_notification_mails(&state, notice_comment).await;
 
     invalidate_comment_cache_for_target(&state, &item.target_type, item.target_id).await;
     record_comment_sync_event(&state, "create", &item.target_type, item.target_id).await;
@@ -169,7 +166,7 @@ pub async fn admin_list_comments(
     headers: HeaderMap,
     Query(query): Query<AdminCommentQuery>,
 ) -> AppResult<Json<AdminCommentListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let page = query.page.unwrap_or(1).max(1);
     let size = query.size.unwrap_or(20).clamp(1, 100);
@@ -202,12 +199,6 @@ pub async fn admin_list_comments(
     }
     .max(0);
 
-    let total_pages = if total <= 0 {
-        0
-    } else {
-        (total + size - 1) / size
-    };
-
     let rows = if total <= 0 {
         vec![]
     } else if keyword.is_empty() {
@@ -215,6 +206,7 @@ pub async fn admin_list_comments(
             r#"
             SELECT
                 id::bigint AS id,
+                xmin::text AS version,
                 parent_id::bigint AS parent_id,
                 target_type,
                 target_id::bigint AS target_id,
@@ -242,6 +234,7 @@ pub async fn admin_list_comments(
             r#"
             SELECT
                 id::bigint AS id,
+                xmin::text AS version,
                 parent_id::bigint AS parent_id,
                 target_type,
                 target_id::bigint AS target_id,
@@ -276,12 +269,7 @@ pub async fn admin_list_comments(
 
     Ok(Json(AdminCommentListResponse {
         data,
-        pagination: AdminPagination {
-            page,
-            size,
-            total,
-            total_pages,
-        },
+        pagination: Pagination::new(page, size, total),
     }))
 }
 
@@ -292,12 +280,14 @@ pub async fn admin_update_comment(
     Path(comment_id): Path<i64>,
     Json(payload): Json<AdminCommentUpdatePayload>,
 ) -> AppResult<Json<AdminCommentDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let expected_version = payload.expected_version.clone();
 
     let current = sqlx::query_as::<_, CommentItem>(
         r#"
         SELECT
             id::bigint AS id,
+            xmin::text AS version,
             parent_id::bigint AS parent_id,
             target_type,
             target_id::bigint AS target_id,
@@ -333,8 +323,10 @@ pub async fn admin_update_comment(
             status = $7,
             update_time = CURRENT_TIMESTAMP
         WHERE id = $1
+          AND ($8::text IS NULL OR xmin::text = $8)
         RETURNING
             id::bigint AS id,
+            xmin::text AS version,
             parent_id::bigint AS parent_id,
             target_type,
             target_id::bigint AS target_id,
@@ -376,9 +368,17 @@ pub async fn admin_update_comment(
             .map(|value| if value > 0 { 1 } else { 0 })
             .unwrap_or(current.status),
     )
-    .fetch_one(&state.db_pool)
+    .bind(expected_version.as_deref())
+    .fetch_optional(&state.db_pool)
     .await
-    .map_err(|error| AppError::internal(format!("Failed to update comment: {error}")))?;
+    .map_err(|error| AppError::internal(format!("Failed to update comment: {error}")))?
+    .ok_or_else(|| {
+        if expected_version.is_some() {
+            AppError::Conflict("Comment was modified by another request".to_string())
+        } else {
+            AppError::not_found("Comment not found")
+        }
+    })?;
     invalidate_comment_cache_for_target(&state, &current.target_type, current.target_id).await;
     record_comment_sync_event(&state, "update", &current.target_type, current.target_id).await;
 
@@ -393,7 +393,7 @@ pub async fn admin_delete_comment(
     headers: HeaderMap,
     Path(comment_id): Path<i64>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let target = sqlx::query_as::<_, (String, i64)>(
         "SELECT target_type, target_id::bigint AS target_id FROM comment WHERE id = $1 LIMIT 1",
@@ -433,25 +433,6 @@ pub async fn admin_delete_comment(
         success: true,
         message: "Comment deleted".to_string(),
     }))
-}
-
-fn normalize_required_text(value: String, field_name: &str) -> AppResult<String> {
-    let normalized = value.trim().to_string();
-    if normalized.is_empty() {
-        return Err(AppError::Unprocessable(format!("{field_name} is required")));
-    }
-    Ok(normalized)
-}
-
-fn normalize_optional_text(value: Option<String>) -> Option<String> {
-    value.and_then(|raw| {
-        let normalized = raw.trim().to_string();
-        if normalized.is_empty() {
-            None
-        } else {
-            Some(normalized)
-        }
-    })
 }
 
 fn normalize_update_optional_text(next: Option<String>, current: Option<String>) -> Option<String> {

@@ -1,23 +1,33 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, header},
     response::IntoResponse,
     routing::{get, post},
 };
 use chrono::{NaiveDateTime, Utc};
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::{
+    api_response::Pagination,
+    client_ip,
+    comment_repository::{self, CommentRow, NewComment},
     error::{AppError, AppResult},
     routes::{admin_auth, admin_friends, admin_mail, comment_targets, sync_api},
     state::AppState,
+    text::{normalize_optional_text_limited, truncate_text},
+};
+
+use super::comment_validation::{
+    CommentCreateRequest, NormalizedCommentCreatePayload, SUPPORTED_COMMENT_TARGET_TYPES,
+    normalize_comment_create_payload,
 };
 
 const DEFAULT_ARTICLE_PAGE_SIZE: i64 = 20;
@@ -32,19 +42,9 @@ const COMMENT_CACHE_STATUS_PUBLISHED: i64 = 1;
 const COMMENT_RATE_LIMIT_WINDOW_SECONDS: i64 = 45;
 const COMMENT_RATE_LIMIT_MAX_PER_IP: i64 = 5;
 const COMMENT_DUPLICATE_WINDOW_SECONDS: i64 = 600;
-const COMMENT_MAX_LINKS: usize = 8;
 const FRIEND_APPLY_RATE_LIMIT_SECONDS: i64 = 300;
 const FRIEND_APPLY_RATE_LIMIT_PER_IP: usize = 5;
 const FRIEND_APPLY_DUPLICATE_WINDOW_DAYS: i64 = 14;
-
-const SUPPORTED_COMMENT_TARGET_TYPES: &[&str] = &[
-    "article",
-    "album",
-    "daily",
-    "project",
-    "singlepage",
-    "friend_page",
-];
 
 const PUBLIC_VISIBLE_SETTING_KEYS: &[&str] = &[
     "site_title",
@@ -86,11 +86,6 @@ const COMMENT_CACHE_TTL_SECONDS: u64 = 8;
 const SETTINGS_CACHE_KEY: &str = "settings:list";
 const SETTINGS_WITH_THEME_DETAILS_CACHE_KEY: &str = "settings:list:with-theme-details";
 const SETTINGS_CACHE_TTL_SECONDS: u64 = 60;
-
-static WHITESPACE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\s+").expect("whitespace regex should compile"));
-static LINK_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)https?://|www\.").expect("link regex should compile"));
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -160,17 +155,9 @@ struct ArticleItem {
 }
 
 #[derive(Serialize)]
-struct ArticlePagination {
-    page: i64,
-    size: i64,
-    total: i64,
-    total_pages: i64,
-}
-
-#[derive(Serialize)]
 struct ArticleListResponse {
     data: Vec<ArticleItem>,
-    pagination: ArticlePagination,
+    pagination: Pagination,
 }
 
 #[derive(Serialize)]
@@ -195,7 +182,9 @@ async fn get_articles(
         .clamp(1, MAX_ARTICLE_PAGE_SIZE);
     let offset = (page - 1) * size;
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(id) FROM article WHERE status = 1")
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(id) FROM article WHERE status = 1 AND deleted_at IS NULL AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)",
+    )
         .fetch_one(&state.db_pool)
         .await
         .map_err(|error| AppError::internal(format!("Failed to count articles: {error}")))?;
@@ -203,12 +192,7 @@ async fn get_articles(
     if total <= 0 {
         return Ok(Json(ArticleListResponse {
             data: Vec::new(),
-            pagination: ArticlePagination {
-                page,
-                size,
-                total: 0,
-                total_pages: 0,
-            },
+            pagination: Pagination::new(page, size, 0),
         }));
     }
 
@@ -230,6 +214,8 @@ async fn get_articles(
             content
         FROM article
         WHERE status = 1
+          AND deleted_at IS NULL
+          AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)
         ORDER BY top DESC, "lastEditTime" DESC, id DESC
         OFFSET $1
         LIMIT $2
@@ -242,16 +228,9 @@ async fn get_articles(
     .map_err(|error| AppError::internal(format!("Failed to list articles: {error}")))?;
 
     let data = rows.into_iter().map(map_article_item).collect::<Vec<_>>();
-    let total_pages = (total + size - 1) / size;
-
     Ok(Json(ArticleListResponse {
         data,
-        pagination: ArticlePagination {
-            page,
-            size,
-            total,
-            total_pages,
-        },
+        pagination: Pagination::new(page, size, total),
     }))
 }
 
@@ -267,13 +246,18 @@ async fn get_article_detail(
 
 async fn post_article_read(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     Path(article_id): Path<i64>,
 ) -> AppResult<Json<ArticleDetailResponse>> {
     if article_id <= 0 {
         return Err(AppError::BadRequest("Invalid article id".to_string()));
     }
+    enforce_public_write_rate_limit(&state, &headers, remote_addr, "article-read", 120, 60).await?;
 
-    let updated = sqlx::query("UPDATE article SET read = read + 1 WHERE id = $1 AND status = 1")
+    let updated = sqlx::query(
+        "UPDATE article SET read = read + 1 WHERE id = $1 AND status = 1 AND deleted_at IS NULL AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)",
+    )
         .bind(article_id)
         .execute(&state.db_pool)
         .await
@@ -294,11 +278,13 @@ async fn post_article_read(
 async fn post_article_like(
     State(state): State<AppState>,
     headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     Path(article_id): Path<i64>,
 ) -> AppResult<impl IntoResponse> {
     if article_id <= 0 {
         return Err(AppError::Unprocessable("Invalid article id".to_string()));
     }
+    enforce_public_write_rate_limit(&state, &headers, remote_addr, "article-like", 30, 60).await?;
 
     let mut liked_ids = parse_liked_cookie(headers.get(header::COOKIE), ARTICLE_LIKE_COOKIE_KEY);
     if liked_ids.contains(&article_id) {
@@ -306,7 +292,9 @@ async fn post_article_like(
     }
 
     let updated =
-        sqlx::query("UPDATE article SET like_count = like_count + 1 WHERE id = $1 AND status = 1")
+        sqlx::query(
+            "UPDATE article SET like_count = like_count + 1 WHERE id = $1 AND status = 1 AND deleted_at IS NULL AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)",
+        )
             .bind(article_id)
             .execute(&state.db_pool)
             .await
@@ -353,6 +341,8 @@ async fn fetch_published_article(state: &AppState, article_id: i64) -> AppResult
             content
         FROM article
         WHERE id = $1 AND status = 1
+          AND deleted_at IS NULL
+          AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)
         LIMIT 1
         "#,
     )
@@ -453,6 +443,8 @@ async fn get_projects(State(state): State<AppState>) -> AppResult<Json<ProjectLi
             update_time
         FROM project
         WHERE status = 1
+          AND deleted_at IS NULL
+          AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)
         ORDER BY sort ASC, update_time DESC, id DESC
         "#,
     )
@@ -490,6 +482,8 @@ async fn get_project_detail(
             update_time
         FROM project
         WHERE id = $1 AND status = 1
+          AND deleted_at IS NULL
+          AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)
         LIMIT 1
         "#,
     )
@@ -736,6 +730,9 @@ async fn get_dailies(State(state): State<AppState>) -> AppResult<Json<DailyListR
             km.source_url AS movie_url
         FROM daily d
         LEFT JOIN kuma_movie km ON km.id = d.kuma_movie_id
+        WHERE d.status = 1
+          AND d.deleted_at IS NULL
+          AND (d.scheduled_publish_at IS NULL OR d.scheduled_publish_at <= CURRENT_TIMESTAMP)
         ORDER BY d.create_time DESC, d.id DESC
         "#,
     )
@@ -784,6 +781,9 @@ async fn fetch_daily_row_by_id(state: &AppState, daily_id: i64) -> AppResult<Dai
         FROM daily d
         LEFT JOIN kuma_movie km ON km.id = d.kuma_movie_id
         WHERE d.id = $1
+          AND d.status = 1
+          AND d.deleted_at IS NULL
+          AND (d.scheduled_publish_at IS NULL OR d.scheduled_publish_at <= CURRENT_TIMESTAMP)
         LIMIT 1
         "#,
     )
@@ -910,6 +910,9 @@ async fn get_albums(State(state): State<AppState>) -> AppResult<Json<AlbumListRe
             create_time,
             update_time
         FROM album
+        WHERE status = 1
+          AND deleted_at IS NULL
+          AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)
         ORDER BY update_time DESC, id DESC
         "#,
     )
@@ -939,18 +942,22 @@ async fn get_album_detail(
 async fn post_album_like(
     State(state): State<AppState>,
     headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     Path(album_id): Path<i64>,
 ) -> AppResult<impl IntoResponse> {
     if album_id <= 0 {
         return Err(AppError::Unprocessable("Invalid album id".to_string()));
     }
+    enforce_public_write_rate_limit(&state, &headers, remote_addr, "album-like", 30, 60).await?;
 
     let mut liked_ids = parse_liked_cookie(headers.get(header::COOKIE), ALBUM_LIKE_COOKIE_KEY);
     if liked_ids.contains(&album_id) {
         return Err(AppError::Conflict("Already liked".to_string()));
     }
 
-    let updated = sqlx::query("UPDATE album SET like_count = like_count + 1 WHERE id = $1")
+    let updated = sqlx::query(
+        "UPDATE album SET like_count = like_count + 1 WHERE id = $1 AND status = 1 AND deleted_at IS NULL AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)",
+    )
         .bind(album_id)
         .execute(&state.db_pool)
         .await
@@ -993,6 +1000,9 @@ async fn fetch_album_row_by_id(state: &AppState, album_id: i64) -> AppResult<Alb
             update_time
         FROM album
         WHERE id = $1
+          AND status = 1
+          AND deleted_at IS NULL
+          AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)
         LIMIT 1
         "#,
     )
@@ -1080,6 +1090,8 @@ async fn get_pages(State(state): State<AppState>) -> AppResult<Json<PageListResp
             update_time
         FROM singlepage
         WHERE status = 1
+          AND deleted_at IS NULL
+          AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)
         ORDER BY sort ASC, update_time DESC, id DESC
         "#,
     )
@@ -1118,6 +1130,8 @@ async fn get_page_detail(
             update_time
         FROM singlepage
         WHERE page_key = $1 AND status = 1
+          AND deleted_at IS NULL
+          AND (scheduled_publish_at IS NULL OR scheduled_publish_at <= CURRENT_TIMESTAMP)
         LIMIT 1
         "#,
     )
@@ -1235,11 +1249,7 @@ async fn get_theme_settings(
 
     let active_profile = setting_map
         .get("theme_active_profile")
-        .and_then(|item| {
-            item.setting_content
-                .as_str()
-                .map(|value| normalize_theme_file_name(value))
-        })
+        .and_then(|item| item.setting_content.as_str().map(normalize_theme_file_name))
         .filter(|value| profiles.contains_key(value))
         .unwrap_or_else(|| {
             if profiles.contains_key("rei.json") {
@@ -1408,48 +1418,42 @@ async fn list_settings(state: &AppState, include_theme_details: bool) -> Vec<Set
         SETTINGS_CACHE_KEY
     };
 
-    if let Some(cached) = state.runtime_cache.get::<Vec<SettingItem>>(cache_key).await {
-        return cached;
-    }
+    let cache = state.runtime_cache.clone();
+    cache
+        .get_or_load(cache_key, SETTINGS_CACHE_TTL_SECONDS, || async {
+            let key_list = build_setting_key_list(include_theme_details);
+            let rows = sqlx::query_as::<_, SettingRow>(
+                r#"
+                SELECT
+                    setting_key,
+                    setting_type::text AS setting_type,
+                    setting_content,
+                    description,
+                    updated_at,
+                    created_at
+                FROM settings
+                WHERE setting_key = ANY($1)
+                ORDER BY setting_key ASC
+                "#,
+            )
+            .bind(key_list)
+            .fetch_all(&state.db_pool)
+            .await;
 
-    let key_list = build_setting_key_list(include_theme_details);
-    let rows = sqlx::query_as::<_, SettingRow>(
-        r#"
-        SELECT
-            setting_key,
-            setting_type::text AS setting_type,
-            setting_content,
-            description,
-            updated_at,
-            created_at
-        FROM settings
-        WHERE setting_key = ANY($1)
-        ORDER BY setting_key ASC
-        "#,
-    )
-    .bind(key_list)
-    .fetch_all(&state.db_pool)
-    .await;
-
-    let now = Utc::now().naive_utc();
-    let mut map = HashMap::<String, SettingItem>::new();
-
-    if let Ok(rows) = rows {
-        for row in rows {
-            let item = map_setting_item(row);
-            map.insert(item.setting_key.clone(), item);
-        }
-    }
-
-    merge_compat_defaults(&mut map, now);
-
-    let mut items = map.into_values().collect::<Vec<_>>();
-    items.sort_by(|left, right| left.setting_key.cmp(&right.setting_key));
-    state
-        .runtime_cache
-        .set(cache_key, items.clone(), SETTINGS_CACHE_TTL_SECONDS)
-        .await;
-    items
+            let now = Utc::now().naive_utc();
+            let mut map = HashMap::<String, SettingItem>::new();
+            if let Ok(rows) = rows {
+                for row in rows {
+                    let item = map_setting_item(row);
+                    map.insert(item.setting_key.clone(), item);
+                }
+            }
+            merge_compat_defaults(&mut map, now);
+            let mut items = map.into_values().collect::<Vec<_>>();
+            items.sort_by(|left, right| left.setting_key.cmp(&right.setting_key));
+            items
+        })
+        .await
 }
 
 fn build_setting_key_filter(include_theme_details: bool) -> HashSet<&'static str> {
@@ -1562,35 +1566,6 @@ struct CommentListQuery {
     status: Option<i64>,
 }
 
-#[derive(Deserialize)]
-struct CommentCreateRequest {
-    parent_id: Option<i64>,
-    target_type: String,
-    target_id: i64,
-    content: String,
-    nickname: String,
-    email: Option<String>,
-    website: Option<String>,
-}
-
-#[derive(sqlx::FromRow)]
-struct CommentRow {
-    id: i64,
-    parent_id: i64,
-    target_type: String,
-    target_id: i64,
-    content: String,
-    nickname: String,
-    email: Option<String>,
-    website: Option<String>,
-    like_count: i64,
-    status: i64,
-    is_admin: i64,
-    ip: Option<String>,
-    create_time: NaiveDateTime,
-    update_time: NaiveDateTime,
-}
-
 #[derive(Serialize, Deserialize, Clone)]
 struct CommentItem {
     id: i64,
@@ -1647,34 +1622,8 @@ async fn get_comments(
         return Ok(Json(CommentListResponse { data: cached }));
     }
 
-    let rows = sqlx::query_as::<_, CommentRow>(
-        r#"
-        SELECT
-            id::bigint AS id,
-            parent_id::bigint AS parent_id,
-            target_type,
-            target_id::bigint AS target_id,
-            content,
-            nickname,
-            email,
-            website,
-            like_count::bigint AS like_count,
-            status::bigint AS status,
-            is_admin::bigint AS is_admin,
-            ip,
-            create_time,
-            update_time
-        FROM comment
-        WHERE target_type = $1 AND target_id = $2 AND status = $3
-        ORDER BY create_time ASC, id ASC
-        "#,
-    )
-    .bind(target_type)
-    .bind(query.target_id)
-    .bind(status)
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|error| AppError::internal(format!("Failed to list comments: {error}")))?;
+    let rows =
+        comment_repository::list(&state.db_pool, &target_type, query.target_id, status).await?;
 
     let items = rows.into_iter().map(map_comment_item).collect::<Vec<_>>();
     let tree = build_comment_tree(items);
@@ -1688,13 +1637,26 @@ async fn get_comments(
 async fn post_comment(
     State(state): State<AppState>,
     headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<CommentCreateRequest>,
 ) -> AppResult<Json<CommentDetailResponse>> {
-    let ip_address = resolve_client_ip(&headers);
+    let ip_address = Some(
+        client_ip::resolve(&headers, remote_addr, state.settings.trust_proxy_headers).to_string(),
+    );
+    enforce_public_write_rate_limit(
+        &state,
+        &headers,
+        remote_addr,
+        "comment-create",
+        COMMENT_RATE_LIMIT_MAX_PER_IP as usize,
+        COMMENT_RATE_LIMIT_WINDOW_SECONDS as u64,
+    )
+    .await?;
     let marker_header = headers
         .get("x-nehex-admin-marker")
         .and_then(|value| value.to_str().ok());
-    let is_admin = admin_auth::resolve_admin_identity_from_headers(&state, &headers, marker_header);
+    let is_admin =
+        admin_auth::resolve_admin_identity_from_headers(&state, &headers, marker_header).await;
 
     let normalized = normalize_comment_create_payload(payload)?;
     validate_comment_parent(&state, &normalized).await?;
@@ -1704,49 +1666,24 @@ async fn post_comment(
         normalized.target_type, normalized.target_id
     );
 
-    let row = sqlx::query_as::<_, CommentRow>(
-        r#"
-        INSERT INTO comment (
-            parent_id,
-            target_type,
-            target_id,
-            content,
-            nickname,
-            email,
-            website,
+    let stored_ip = ip_address
+        .as_deref()
+        .map(|value| truncate_text(value.to_string(), 50));
+    let row = comment_repository::insert(
+        &state.db_pool,
+        NewComment {
+            parent_id: normalized.parent_id,
+            target_type: &normalized.target_type,
+            target_id: normalized.target_id,
+            content: &normalized.content,
+            nickname: &normalized.nickname,
+            email: normalized.email.as_deref(),
+            website: normalized.website.as_deref(),
             is_admin,
-            ip
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING
-            id::bigint AS id,
-            parent_id::bigint AS parent_id,
-            target_type,
-            target_id::bigint AS target_id,
-            content,
-            nickname,
-            email,
-            website,
-            like_count::bigint AS like_count,
-            status::bigint AS status,
-            is_admin::bigint AS is_admin,
-            ip,
-            create_time,
-            update_time
-        "#,
+            ip: stored_ip.as_deref(),
+        },
     )
-    .bind(normalized.parent_id)
-    .bind(normalized.target_type)
-    .bind(normalized.target_id)
-    .bind(normalized.content)
-    .bind(normalized.nickname)
-    .bind(normalized.email)
-    .bind(normalized.website)
-    .bind(if is_admin { 1_i64 } else { 0_i64 })
-    .bind(ip_address.map(|value| truncate_text(value, 50)))
-    .fetch_one(&state.db_pool)
-    .await
-    .map_err(|error| AppError::internal(format!("Failed to create comment: {error}")))?;
+    .await?;
 
     let notice_comment = admin_mail::MailNoticeCommentContext {
         id: row.id,
@@ -1758,7 +1695,7 @@ async fn post_comment(
         content: row.content.clone(),
         create_time: row.create_time,
     };
-    admin_mail::spawn_comment_notification_mails(state.clone(), notice_comment);
+    admin_mail::spawn_comment_notification_mails(&state, notice_comment).await;
 
     state
         .runtime_cache
@@ -1774,56 +1711,20 @@ async fn post_comment(
 async fn post_comment_like(
     State(state): State<AppState>,
     headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     Path(comment_id): Path<i64>,
 ) -> AppResult<impl IntoResponse> {
     if comment_id <= 0 {
         return Err(AppError::Unprocessable("Invalid comment id".to_string()));
     }
+    enforce_public_write_rate_limit(&state, &headers, remote_addr, "comment-like", 30, 60).await?;
 
     let mut liked_ids = parse_liked_cookie(headers.get(header::COOKIE), COMMENT_LIKE_COOKIE_KEY);
     if liked_ids.contains(&comment_id) {
         return Err(AppError::Conflict("Already liked".to_string()));
     }
 
-    let updated =
-        sqlx::query("UPDATE comment SET like_count = like_count + 1 WHERE id = $1 AND status = 1")
-            .bind(comment_id)
-            .execute(&state.db_pool)
-            .await
-            .map_err(|error| AppError::internal(format!("Failed to like comment: {error}")))?;
-
-    if updated.rows_affected() == 0 {
-        return Err(AppError::not_found("Comment not found"));
-    }
-
-    let row = sqlx::query_as::<_, CommentRow>(
-        r#"
-        SELECT
-            id::bigint AS id,
-            parent_id::bigint AS parent_id,
-            target_type,
-            target_id::bigint AS target_id,
-            content,
-            nickname,
-            email,
-            website,
-            like_count::bigint AS like_count,
-            status::bigint AS status,
-            is_admin::bigint AS is_admin,
-            ip,
-            create_time,
-            update_time
-        FROM comment
-        WHERE id = $1 AND status = 1
-        LIMIT 1
-        "#,
-    )
-    .bind(comment_id)
-    .fetch_optional(&state.db_pool)
-    .await
-    .map_err(|error| AppError::internal(format!("Failed to query liked comment: {error}")))?;
-
-    let Some(row) = row else {
+    let Some(row) = comment_repository::like_published(&state.db_pool, comment_id).await? else {
         return Err(AppError::not_found("Comment not found"));
     };
 
@@ -1908,92 +1809,6 @@ fn build_comment_tree(items: Vec<CommentItem>) -> Vec<CommentItem> {
         .collect::<Vec<_>>()
 }
 
-struct NormalizedCommentCreatePayload {
-    parent_id: i64,
-    target_type: String,
-    target_id: i64,
-    content: String,
-    nickname: String,
-    email: Option<String>,
-    website: Option<String>,
-}
-
-fn normalize_comment_create_payload(
-    payload: CommentCreateRequest,
-) -> Result<NormalizedCommentCreatePayload, AppError> {
-    let parent_id = payload.parent_id.unwrap_or(0);
-    if parent_id < 0 {
-        return Err(AppError::Unprocessable(
-            "parent_id must be >= 0".to_string(),
-        ));
-    }
-
-    let target_type = payload.target_type.trim().to_lowercase();
-    if target_type.is_empty() || target_type.len() > 20 {
-        return Err(AppError::Unprocessable(
-            "Unsupported target_type".to_string(),
-        ));
-    }
-    if !SUPPORTED_COMMENT_TARGET_TYPES.contains(&target_type.as_str()) {
-        return Err(AppError::Unprocessable(
-            "Unsupported target_type".to_string(),
-        ));
-    }
-
-    if payload.target_id <= 0 {
-        return Err(AppError::Unprocessable(
-            "target_id must be >= 1".to_string(),
-        ));
-    }
-
-    let content = normalize_comment_content(&payload.content);
-    if content.is_empty() || content.chars().count() > 1200 {
-        return Err(AppError::Unprocessable("content is required".to_string()));
-    }
-
-    let nickname = payload.nickname.trim().to_string();
-    if nickname.is_empty() || nickname.chars().count() > 100 {
-        return Err(AppError::Unprocessable("nickname is required".to_string()));
-    }
-
-    let email = normalize_optional_text(payload.email, 255)?;
-    let website = normalize_optional_text(payload.website, 255)?;
-
-    Ok(NormalizedCommentCreatePayload {
-        parent_id,
-        target_type,
-        target_id: payload.target_id,
-        content,
-        nickname,
-        email,
-        website,
-    })
-}
-
-fn normalize_comment_content(value: &str) -> String {
-    let value = value.replace("\r\n", "\n");
-    WHITESPACE_RE.replace_all(&value, " ").trim().to_string()
-}
-
-fn normalize_optional_text(
-    value: Option<String>,
-    max_len: usize,
-) -> Result<Option<String>, AppError> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let normalized = value.trim().to_string();
-    if normalized.is_empty() {
-        return Ok(None);
-    }
-    if normalized.chars().count() > max_len {
-        return Err(AppError::Unprocessable(format!(
-            "Field length must be <= {max_len}"
-        )));
-    }
-    Ok(Some(normalized))
-}
-
 async fn validate_comment_parent(
     state: &AppState,
     payload: &NormalizedCommentCreatePayload,
@@ -2002,22 +1817,14 @@ async fn validate_comment_parent(
         return Ok(());
     }
 
-    let parent_exists = sqlx::query_scalar::<_, i64>(
-        r#"
-        SELECT id::bigint
-        FROM comment
-        WHERE id = $1 AND target_type = $2 AND target_id = $3
-        LIMIT 1
-        "#,
+    if !comment_repository::parent_exists(
+        &state.db_pool,
+        payload.parent_id,
+        &payload.target_type,
+        payload.target_id,
     )
-    .bind(payload.parent_id)
-    .bind(&payload.target_type)
-    .bind(payload.target_id)
-    .fetch_optional(&state.db_pool)
-    .await
-    .map_err(|error| AppError::internal(format!("Failed to validate parent comment: {error}")))?;
-
-    if parent_exists.is_none() {
+    .await?
+    {
         return Err(AppError::Unprocessable(
             "Invalid parent_id for this target".to_string(),
         ));
@@ -2030,40 +1837,11 @@ async fn validate_comment_payload(
     payload: &NormalizedCommentCreatePayload,
     ip_address: Option<&str>,
 ) -> AppResult<()> {
-    let lowered = format!(" {} ", payload.content.to_lowercase());
-    for pattern in [
-        "<script",
-        "</script",
-        "javascript:",
-        "onerror=",
-        "onload=",
-        " union select ",
-        " drop table ",
-        " delete from ",
-    ] {
-        if lowered.contains(pattern) {
-            return Err(AppError::BadRequest(
-                "Comment contains blocked content".to_string(),
-            ));
-        }
-    }
-
-    if looks_like_spam(&payload.content) {
-        return Err(AppError::BadRequest("Comment looks like spam".to_string()));
-    }
-
     let now = Utc::now().naive_utc();
     if let Some(ip_address) = ip_address {
         let cutoff = now - chrono::TimeDelta::seconds(COMMENT_RATE_LIMIT_WINDOW_SECONDS);
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(id) FROM comment WHERE ip = $1 AND create_time >= $2")
-                .bind(ip_address)
-                .bind(cutoff)
-                .fetch_one(&state.db_pool)
-                .await
-                .map_err(|error| {
-                    AppError::internal(format!("Failed to check comment rate limit: {error}"))
-                })?;
+        let count =
+            comment_repository::count_recent_by_ip(&state.db_pool, ip_address, cutoff).await?;
 
         if count >= COMMENT_RATE_LIMIT_MAX_PER_IP {
             return Err(AppError::TooManyRequests(
@@ -2073,78 +1851,28 @@ async fn validate_comment_payload(
     }
 
     let duplicate_cutoff = now - chrono::TimeDelta::seconds(COMMENT_DUPLICATE_WINDOW_SECONDS);
-    let duplicate_exists = if let Some(ip_address) = ip_address {
-        sqlx::query_scalar::<_, i64>(
-            r#"
-            SELECT id::bigint
-            FROM comment
-            WHERE
-                target_type = $1
-                AND target_id = $2
-                AND parent_id = $3
-                AND nickname = $4
-                AND content = $5
-                AND create_time >= $6
-                AND ip = $7
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&payload.target_type)
-        .bind(payload.target_id)
-        .bind(payload.parent_id)
-        .bind(&payload.nickname)
-        .bind(&payload.content)
-        .bind(duplicate_cutoff)
-        .bind(ip_address)
-        .fetch_optional(&state.db_pool)
-        .await
-        .map_err(|error| AppError::internal(format!("Failed to check duplicate comment: {error}")))?
-        .is_some()
-    } else {
-        sqlx::query_scalar::<_, i64>(
-            r#"
-            SELECT id::bigint
-            FROM comment
-            WHERE
-                target_type = $1
-                AND target_id = $2
-                AND parent_id = $3
-                AND nickname = $4
-                AND content = $5
-                AND create_time >= $6
-            ORDER BY id DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(&payload.target_type)
-        .bind(payload.target_id)
-        .bind(payload.parent_id)
-        .bind(&payload.nickname)
-        .bind(&payload.content)
-        .bind(duplicate_cutoff)
-        .fetch_optional(&state.db_pool)
-        .await
-        .map_err(|error| AppError::internal(format!("Failed to check duplicate comment: {error}")))?
-        .is_some()
-    };
+    let duplicate_exists = comment_repository::duplicate_exists(
+        &state.db_pool,
+        &NewComment {
+            parent_id: payload.parent_id,
+            target_type: &payload.target_type,
+            target_id: payload.target_id,
+            content: &payload.content,
+            nickname: &payload.nickname,
+            email: payload.email.as_deref(),
+            website: payload.website.as_deref(),
+            is_admin: false,
+            ip: ip_address,
+        },
+        duplicate_cutoff,
+    )
+    .await?;
 
     if duplicate_exists {
         return Err(AppError::Conflict("Duplicate comment detected".to_string()));
     }
 
     Ok(())
-}
-
-fn looks_like_spam(content: &str) -> bool {
-    if has_long_repeated_char_run(content, 40) {
-        return true;
-    }
-    let unique_count = content.chars().collect::<HashSet<_>>().len();
-    if content.chars().count() >= 30 && unique_count <= 3 {
-        return true;
-    }
-    LINK_RE.find_iter(content).count() > COMMENT_MAX_LINKS
 }
 
 async fn record_comment_sync_event(
@@ -2155,30 +1883,6 @@ async fn record_comment_sync_event(
 ) {
     let token = comment_targets::build_comment_sync_token(target_type, target_id);
     sync_api::record_content_change_best_effort(state, "comment", action, vec![token]).await;
-}
-
-fn has_long_repeated_char_run(content: &str, min_run: usize) -> bool {
-    if min_run <= 1 {
-        return !content.is_empty();
-    }
-
-    let mut prev: Option<char> = None;
-    let mut run_len = 0usize;
-
-    for ch in content.chars() {
-        if Some(ch) == prev {
-            run_len += 1;
-        } else {
-            prev = Some(ch);
-            run_len = 1;
-        }
-
-        if run_len >= min_run {
-            return true;
-        }
-    }
-
-    false
 }
 
 #[derive(sqlx::FromRow)]
@@ -2286,10 +1990,22 @@ async fn get_friends(State(state): State<AppState>) -> AppResult<Json<FriendList
 async fn post_friend_apply(
     State(state): State<AppState>,
     headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<FriendApplyRequest>,
 ) -> AppResult<Json<FriendApplyResponse>> {
     let payload = normalize_friend_apply_payload(payload)?;
-    let ip_address = resolve_client_ip(&headers);
+    let ip_address = Some(
+        client_ip::resolve(&headers, remote_addr, state.settings.trust_proxy_headers).to_string(),
+    );
+    enforce_public_write_rate_limit(
+        &state,
+        &headers,
+        remote_addr,
+        "friend-apply",
+        FRIEND_APPLY_RATE_LIMIT_PER_IP,
+        FRIEND_APPLY_RATE_LIMIT_SECONDS as u64,
+    )
+    .await?;
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -2435,16 +2151,16 @@ fn normalize_friend_apply_payload(
         ));
     }
 
-    let site_description = normalize_optional_text(payload.site_description, 1000)?;
-    let site_icon = normalize_optional_text(payload.site_icon, 500)?;
-    if let Some(site_icon) = site_icon.as_deref() {
-        if !is_valid_http_url(site_icon) {
-            return Err(AppError::Unprocessable(
-                "URL must start with http:// or https://".to_string(),
-            ));
-        }
+    let site_description = normalize_optional_text_limited(payload.site_description, 1000)?;
+    let site_icon = normalize_optional_text_limited(payload.site_icon, 500)?;
+    if let Some(site_icon) = site_icon.as_deref()
+        && !is_valid_http_url(site_icon)
+    {
+        return Err(AppError::Unprocessable(
+            "URL must start with http:// or https://".to_string(),
+        ));
     }
-    let contact = normalize_optional_text(payload.contact, 255)?;
+    let contact = normalize_optional_text_limited(payload.contact, 255)?;
 
     Ok(NormalizedFriendApplyPayload {
         site_title,
@@ -2471,24 +2187,38 @@ fn normalize_friend_status(value: &str) -> String {
     "ok".to_string()
 }
 
-fn is_valid_http_url(value: &str) -> bool {
+pub(super) fn is_valid_http_url(value: &str) -> bool {
     Url::parse(value)
         .ok()
         .map(|url| (url.scheme() == "http" || url.scheme() == "https") && url.host_str().is_some())
         .unwrap_or(false)
 }
 
-fn resolve_client_ip(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-fn truncate_text(value: String, max_len: usize) -> String {
-    value.chars().take(max_len).collect::<String>()
+async fn enforce_public_write_rate_limit(
+    state: &AppState,
+    headers: &HeaderMap,
+    remote_addr: SocketAddr,
+    action: &str,
+    action_limit: usize,
+    action_window_seconds: u64,
+) -> AppResult<()> {
+    let ip = client_ip::resolve(headers, remote_addr, state.settings.trust_proxy_headers);
+    state
+        .security_store
+        .consume_rate_limit(
+            &format!("public:all:{ip}"),
+            state.settings.public_write_rate_limit_per_minute,
+            60,
+        )
+        .await?;
+    state
+        .security_store
+        .consume_rate_limit(
+            &format!("public:{action}:{ip}"),
+            action_limit,
+            action_window_seconds,
+        )
+        .await
 }
 
 fn parse_liked_cookie(cookie_header: Option<&header::HeaderValue>, key: &str) -> Vec<i64> {
@@ -2499,11 +2229,11 @@ fn parse_liked_cookie(cookie_header: Option<&header::HeaderValue>, key: &str) ->
     let mut value = "";
     for chunk in raw.split(';') {
         let trimmed = chunk.trim();
-        if let Some((cookie_key, cookie_value)) = trimmed.split_once('=') {
-            if cookie_key.trim() == key {
-                value = cookie_value.trim();
-                break;
-            }
+        if let Some((cookie_key, cookie_value)) = trimmed.split_once('=')
+            && cookie_key.trim() == key
+        {
+            value = cookie_value.trim();
+            break;
         }
     }
 
@@ -2533,4 +2263,34 @@ fn format_liked_cookie_value(key: &str, ids: &[i64]) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!("{key}={joined}; Max-Age={LIKE_COOKIE_MAX_AGE_SECONDS}; Path=/; SameSite=Lax")
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::{
+        ARTICLE_LIKE_COOKIE_KEY, format_liked_cookie_value, is_valid_http_url, parse_liked_cookie,
+    };
+
+    #[test]
+    fn public_url_validation_rejects_scripts_and_missing_hosts() {
+        assert!(is_valid_http_url("https://example.com/path"));
+        assert!(is_valid_http_url("http://localhost:7878"));
+        assert!(!is_valid_http_url("javascript:alert(1)"));
+        assert!(!is_valid_http_url("/relative/path"));
+        assert!(!is_valid_http_url("https:///"));
+    }
+
+    #[test]
+    fn liked_cookie_parser_deduplicates_and_ignores_invalid_ids() {
+        let header = HeaderValue::from_static("other=x; article_liked_ids=3,2,3,-1,bad,0,4");
+        assert_eq!(
+            parse_liked_cookie(Some(&header), ARTICLE_LIKE_COOKIE_KEY),
+            vec![3, 2, 4]
+        );
+        let cookie = format_liked_cookie_value(ARTICLE_LIKE_COOKIE_KEY, &[3, 2, 4]);
+        assert!(cookie.starts_with("article_liked_ids=3,2,4;"));
+        assert!(cookie.contains("SameSite=Lax"));
+    }
 }

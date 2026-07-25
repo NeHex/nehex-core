@@ -29,11 +29,25 @@ export async function executeDeveloperCli(
   engine: DeveloperCliEngine,
   command: string,
 ): Promise<DeveloperCliExecuteResult> {
+  const confirmationResponse = await adminFetch('/admin-api/developer/cli/confirm', {
+    method: 'POST',
+    body: JSON.stringify({ engine, command }),
+  })
+  const confirmationPayload = await confirmationResponse.json() as {
+    data?: { confirmation_token?: unknown }
+  }
+  const confirmationToken = typeof confirmationPayload?.data?.confirmation_token === 'string'
+    ? confirmationPayload.data.confirmation_token
+    : ''
+  if (!confirmationToken) {
+    throw new Error('Failed to obtain developer command confirmation')
+  }
   const response = await adminFetch('/admin-api/developer/cli/execute', {
     method: 'POST',
     body: JSON.stringify({
       engine,
       command,
+      confirmation_token: confirmationToken,
     }),
   })
   const payload = await response.json() as DeveloperCliExecuteResponse

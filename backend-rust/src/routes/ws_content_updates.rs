@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -9,8 +10,9 @@ use std::{
 
 use axum::{
     Router,
-    extract::{State, ws::Message, ws::WebSocket, ws::WebSocketUpgrade},
-    response::IntoResponse,
+    extract::{ConnectInfo, State, ws::Message, ws::WebSocket, ws::WebSocketUpgrade},
+    http::HeaderMap,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -19,7 +21,7 @@ use serde_json::Value;
 use tokio::sync::{RwLock, mpsc};
 use tracing::warn;
 
-use crate::state::AppState;
+use crate::{client_ip, error::AppError, state::AppState, websocket_limits::WebSocketPermit};
 
 const CONTENT_UPDATES_REDIS_CHANNEL: &str = "nehex:content-updates";
 const REDIS_SUBSCRIBER_RETRY_SECONDS: u64 = 2;
@@ -103,31 +105,75 @@ pub fn router() -> Router<AppState> {
 async fn content_updates_websocket(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+) -> Response {
     let hub = state.content_updates_hub.clone();
-    ws.on_upgrade(move |socket| async move {
-        handle_socket(socket, hub).await;
-    })
+    let ip = client_ip::resolve(&headers, remote_addr, state.settings.trust_proxy_headers);
+    let Some(permit) = state.websocket_limiter.try_acquire(
+        ip,
+        state.settings.websocket_max_connections,
+        state.settings.websocket_max_connections_per_ip,
+    ) else {
+        return AppError::TooManyRequests("WebSocket connection limit exceeded".to_string())
+            .into_response();
+    };
+    let idle_timeout = state.settings.websocket_idle_timeout_seconds;
+    let max_message_bytes = state.settings.websocket_max_message_bytes;
+    ws.max_message_size(max_message_bytes)
+        .on_upgrade(move |socket| async move {
+            handle_socket(socket, hub, permit, idle_timeout, max_message_bytes).await;
+        })
+        .into_response()
 }
 
-async fn handle_socket(socket: WebSocket, hub: Arc<ContentUpdatesHub>) {
+async fn handle_socket(
+    socket: WebSocket,
+    hub: Arc<ContentUpdatesHub>,
+    _permit: WebSocketPermit,
+    idle_timeout_seconds: u64,
+    max_message_bytes: usize,
+) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Value>(128);
 
     let connection_id = hub.connect(tx).await;
+    let ping_interval_seconds = (idle_timeout_seconds.max(3) / 3).max(1);
 
     let writer = tokio::spawn(async move {
-        while let Some(payload) = rx.recv().await {
-            let text = payload.to_string();
-            if sink.send(Message::Text(text.into())).await.is_err() {
-                break;
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(ping_interval_seconds));
+        heartbeat.tick().await;
+        loop {
+            tokio::select! {
+                payload = rx.recv() => {
+                    let Some(payload) = payload else { break; };
+                    if sink.send(Message::Text(payload.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
-    while let Some(message) = stream.next().await {
+    loop {
+        let message = match tokio::time::timeout(
+            Duration::from_secs(idle_timeout_seconds.max(1)),
+            stream.next(),
+        )
+        .await
+        {
+            Ok(Some(message)) => message,
+            Ok(None) | Err(_) => break,
+        };
         match message {
             Ok(Message::Close(_)) => break,
+            Ok(Message::Text(value)) if value.len() > max_message_bytes => break,
+            Ok(Message::Binary(value)) if value.len() > max_message_bytes => break,
             Ok(_) => {}
             Err(_) => break,
         }
@@ -149,15 +195,15 @@ pub async fn emit_content_update_event(state: &AppState, event: ContentUpdateEve
     }
 }
 
-pub fn spawn_redis_subscriber(state: AppState) {
+pub fn spawn_redis_subscriber(state: AppState) -> Option<tokio::task::JoinHandle<()>> {
     if !state.settings.redis_enabled {
-        return;
+        return None;
     }
 
     let redis_url = state.settings.redis_url.clone();
     let hub = state.content_updates_hub.clone();
 
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         loop {
             match subscribe_and_forward_events(&redis_url, hub.clone()).await {
                 Ok(()) => {
@@ -170,7 +216,7 @@ pub fn spawn_redis_subscriber(state: AppState) {
 
             tokio::time::sleep(Duration::from_secs(REDIS_SUBSCRIBER_RETRY_SECONDS)).await;
         }
-    });
+    }))
 }
 
 async fn subscribe_and_forward_events(

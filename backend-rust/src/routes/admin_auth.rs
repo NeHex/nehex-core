@@ -19,7 +19,6 @@ use url::Url;
 use crate::{
     config::normalize_admin_manager_web_path,
     error::{AppError, AppResult},
-    startup,
     state::AppState,
 };
 
@@ -123,6 +122,7 @@ pub struct AdminLoginData {
     #[serde(skip_serializing_if = "Option::is_none")]
     token: Option<String>,
     account: String,
+    role: String,
     expires_at: NaiveDateTime,
 }
 
@@ -155,7 +155,9 @@ struct InstallStatus {
 #[derive(Clone)]
 pub struct AdminPrincipal {
     pub account: String,
+    pub role: String,
     pub expires_at: i64,
+    pub session_version: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -166,6 +168,8 @@ struct AdminTokenClaims {
     exp: i64,
     iat: i64,
     jti: String,
+    #[serde(default)]
+    session_version: u64,
     #[serde(default, rename = "type")]
     token_type: String,
 }
@@ -228,11 +232,9 @@ pub async fn admin_login(
         "account:{}",
         hex::encode(Sha256::digest(account.as_bytes()))
     );
-    let source_key = format!(
-        "source:{}",
-        hex::encode(Sha256::digest(source.as_bytes()))
-    );
-    check_login_rate_limit(&state, &account_key, &source_key).await?;
+    let source_key = format!("source:{}", hex::encode(Sha256::digest(source.as_bytes())));
+    let device_key = login_device_key(&headers);
+    check_login_rate_limit(&state, &account_key, &source_key, &device_key).await?;
 
     let install_status = get_install_status(&state).await.map_err(|error| {
         AppError::ServiceUnavailable(format!("System database is unavailable: {error}"))
@@ -244,7 +246,13 @@ pub async fn admin_login(
         ));
     }
 
-    let (expected_account, expected_password_hash) = get_admin_credentials(&state).await?;
+    let credentials = get_admin_credentials(&state, &account).await?;
+    let Some((expected_account, expected_password_hash, role)) = credentials else {
+        record_login_failure(&state, &account_key, &source_key, &device_key).await?;
+        return Err(AppError::Unauthorized(
+            "Invalid admin credentials".to_string(),
+        ));
+    };
     if expected_account.is_empty() || expected_password_hash.is_empty() {
         return Err(AppError::ServiceUnavailable(
             "Admin account is not configured".to_string(),
@@ -253,7 +261,7 @@ pub async fn admin_login(
 
     let password = payload.password.trim().to_string();
     if account.is_empty() || password.is_empty() {
-        record_login_failure(&state, &account_key, &source_key).await;
+        record_login_failure(&state, &account_key, &source_key, &device_key).await?;
         return Err(AppError::Unauthorized(
             "Invalid admin credentials".to_string(),
         ));
@@ -262,16 +270,24 @@ pub async fn admin_login(
     let (password_matched, should_upgrade_hash) =
         verify_admin_password(&password, &expected_password_hash);
     if account != expected_account || !password_matched {
-        record_login_failure(&state, &account_key, &source_key).await;
+        record_login_failure(&state, &account_key, &source_key, &device_key).await?;
         return Err(AppError::Unauthorized(
             "Invalid admin credentials".to_string(),
         ));
     }
 
-    clear_login_failures(&state, &account_key, &source_key).await;
+    clear_login_failures(&state, &account_key, &source_key, &device_key).await?;
 
     if should_upgrade_hash {
         let upgraded_hash = hash_admin_password(&password, ADMIN_PASSWORD_ITERATIONS);
+        sqlx::query(
+            "UPDATE admin_account SET password_hash = $2, updated_at = CURRENT_TIMESTAMP WHERE account = $1",
+        )
+        .bind(&expected_account)
+        .bind(&upgraded_hash)
+        .execute(&state.db_pool)
+        .await
+        .map_err(|error| AppError::internal(format!("Failed to upgrade admin password: {error}")))?;
         upsert_setting(
             &state,
             "user_account_password",
@@ -284,7 +300,11 @@ pub async fn admin_login(
 
     let now = Utc::now().timestamp();
     let expires_at = now + state.settings.admin_api_token_ttl_seconds.max(300);
-    let token = create_admin_token(&state, &expected_account, expires_at, "")?;
+    let session_version = state
+        .security_store
+        .account_version(&expected_account)
+        .await?;
+    let token = create_admin_token(&state, &expected_account, expires_at, "", session_version)?;
 
     let marker_expires_at = now + state.settings.admin_api_token_ttl_seconds.max(300);
     let marker_token = create_admin_token(
@@ -292,14 +312,24 @@ pub async fn admin_login(
         &expected_account,
         marker_expires_at,
         "admin_public_marker",
+        session_version,
     )?;
 
-    let secure = is_request_secure(&headers);
+    let secure = is_request_secure(
+        state.settings.admin_cookie_secure,
+        state.settings.trust_proxy_headers,
+        &headers,
+    );
     let max_age = (expires_at - now).max(60);
     let marker_max_age = (marker_expires_at - now).max(60);
 
-    let admin_cookie_domain = resolve_cookie_domain(&state.settings.admin_cookie_domain, &headers);
+    let admin_cookie_domain = resolve_cookie_domain(
+        state.settings.trust_proxy_headers,
+        &state.settings.admin_cookie_domain,
+        &headers,
+    );
     let public_cookie_domain = resolve_cookie_domain(
+        state.settings.trust_proxy_headers,
         if state.settings.admin_public_cookie_domain.trim().is_empty() {
             &state.settings.admin_cookie_domain
         } else {
@@ -327,10 +357,12 @@ pub async fn admin_login(
         public_cookie_domain.as_deref(),
     );
 
+    tracing::Span::current().record("account", expected_account.as_str());
     let mut response = Json(AdminLoginResponse {
         data: AdminLoginData {
-            token: Some(token),
-            account: expected_account,
+            token: None,
+            account: expected_account.clone(),
+            role,
             expires_at: ts_to_naive_datetime(expires_at),
         },
     })
@@ -338,6 +370,9 @@ pub async fn admin_login(
 
     append_set_cookie(&mut response, admin_cookie);
     append_set_cookie(&mut response, marker_cookie);
+    response
+        .extensions_mut()
+        .insert(crate::request_context::AuditActor(expected_account));
     Ok(response)
 }
 
@@ -345,25 +380,56 @@ async fn check_login_rate_limit(
     state: &AppState,
     account_key: &str,
     source_key: &str,
+    device_key: &str,
 ) -> AppResult<()> {
-    for key in [account_key, source_key] {
-        if let Err(retry_after) = state.login_rate_limiter.check(key).await {
-            return Err(AppError::TooManyRequests(format!(
-                "Too many login attempts. Retry after {retry_after} seconds."
-            )));
-        }
-    }
-    Ok(())
+    state
+        .security_store
+        .check_login(&[account_key, source_key, device_key])
+        .await
 }
 
-async fn record_login_failure(state: &AppState, account_key: &str, source_key: &str) {
-    let _ = state.login_rate_limiter.record_failure(account_key).await;
-    let _ = state.login_rate_limiter.record_failure(source_key).await;
+async fn record_login_failure(
+    state: &AppState,
+    account_key: &str,
+    source_key: &str,
+    device_key: &str,
+) -> AppResult<()> {
+    crate::metrics::record_login_failure();
+    state
+        .security_store
+        .record_login_failure(&[account_key, source_key, device_key])
+        .await
 }
 
-async fn clear_login_failures(state: &AppState, account_key: &str, source_key: &str) {
-    state.login_rate_limiter.clear(account_key).await;
-    state.login_rate_limiter.clear(source_key).await;
+async fn clear_login_failures(
+    state: &AppState,
+    account_key: &str,
+    source_key: &str,
+    device_key: &str,
+) -> AppResult<()> {
+    state
+        .security_store
+        .clear_login_failures(&[account_key, source_key, device_key])
+        .await
+}
+
+fn login_device_key(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get("x-nehex-device-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            headers
+                .get(header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("unknown-device")
+                .chars()
+                .take(512)
+                .collect()
+        });
+    format!("device:{}", hex::encode(Sha256::digest(raw.as_bytes())))
 }
 
 fn login_source(
@@ -375,20 +441,20 @@ fn login_source(
         if let Some(value) = headers
             .get("x-forwarded-for")
             .and_then(|value| value.to_str().ok())
-        {
-            if let Some(first) = value
+            && let Some(first) = value
                 .split(',')
                 .next()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-            {
-                return first.chars().take(128).collect();
-            }
+        {
+            return first.chars().take(128).collect();
         }
-        if let Some(value) = headers.get("x-real-ip").and_then(|value| value.to_str().ok()) {
-            if !value.trim().is_empty() {
-                return value.trim().chars().take(128).collect();
-            }
+        if let Some(value) = headers
+            .get("x-real-ip")
+            .and_then(|value| value.to_str().ok())
+            && !value.trim().is_empty()
+        {
+            return value.trim().chars().take(128).collect();
         }
     }
 
@@ -400,11 +466,12 @@ pub async fn admin_me(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminLoginResponse>> {
-    let principal = require_admin_principal(&state, &method, &headers)?;
+    let principal = require_admin_principal(&state, &method, &headers).await?;
     Ok(Json(AdminLoginResponse {
         data: AdminLoginData {
             token: None,
             account: principal.account,
+            role: principal.role,
             expires_at: ts_to_naive_datetime(principal.expires_at),
         },
     }))
@@ -415,7 +482,7 @@ pub async fn admin_public_marker(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let principal = require_admin_principal(&state, &method, &headers)?;
+    let principal = require_admin_principal(&state, &method, &headers).await?;
 
     let now = Utc::now().timestamp();
     let marker_expires_at = now + state.settings.admin_api_token_ttl_seconds.max(300);
@@ -424,10 +491,12 @@ pub async fn admin_public_marker(
         &principal.account,
         marker_expires_at,
         "admin_public_marker",
+        principal.session_version,
     )?;
 
     let marker_max_age = (marker_expires_at - now).max(60);
     let public_cookie_domain = resolve_cookie_domain(
+        state.settings.trust_proxy_headers,
         if state.settings.admin_public_cookie_domain.trim().is_empty() {
             &state.settings.admin_cookie_domain
         } else {
@@ -440,7 +509,11 @@ pub async fn admin_public_marker(
         ADMIN_PUBLIC_MARKER_COOKIE_KEY,
         &marker_token,
         marker_max_age,
-        is_request_secure(&headers),
+        is_request_secure(
+            state.settings.admin_cookie_secure,
+            state.settings.trust_proxy_headers,
+            &headers,
+        ),
         false,
         Some("lax"),
         public_cookie_domain.as_deref(),
@@ -463,7 +536,18 @@ pub async fn admin_logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let secure = is_request_secure(&headers);
+    if let Some(token) = extract_bearer_token(headers.get(header::AUTHORIZATION))
+        .or_else(|| get_cookie_value(headers.get(header::COOKIE), ADMIN_TOKEN_COOKIE_KEY))
+        && let Ok(claims) = decode_token_claims(&state.settings.admin_api_secret, &token)
+    {
+        let ttl = claims.exp.saturating_sub(Utc::now().timestamp()).max(0) as u64;
+        state.security_store.revoke_token(&claims.jti, ttl).await?;
+    }
+    let secure = is_request_secure(
+        state.settings.admin_cookie_secure,
+        state.settings.trust_proxy_headers,
+        &headers,
+    );
 
     let mut response = Json(AdminActionResponse {
         success: true,
@@ -472,8 +556,10 @@ pub async fn admin_logout(
     .into_response();
 
     for cookie in build_delete_cookies(
+        &state,
         ADMIN_TOKEN_COOKIE_KEY,
         secure,
+        true,
         &state.settings.admin_cookie_domain,
         &headers,
     ) {
@@ -487,8 +573,10 @@ pub async fn admin_logout(
     };
 
     for cookie in build_delete_cookies(
+        &state,
         ADMIN_PUBLIC_MARKER_COOKIE_KEY,
         secure,
+        false,
         marker_domain_setting,
         &headers,
     ) {
@@ -498,7 +586,7 @@ pub async fn admin_logout(
     Ok(response)
 }
 
-pub fn require_admin_principal(
+pub async fn require_admin_principal(
     state: &AppState,
     method: &Method,
     headers: &HeaderMap,
@@ -511,9 +599,9 @@ pub fn require_admin_principal(
         .to_string();
 
     if admin_client != state.settings.admin_api_client_id {
-        return Err(AppError::Forbidden(
-            "Admin client is not allowed".to_string(),
-        ));
+        return Err(AppError::Forbidden(crate::i18n::current_message(
+            "auth.admin_client_not_allowed",
+        )));
     }
 
     let bearer = extract_bearer_token(headers.get(header::AUTHORIZATION));
@@ -521,17 +609,21 @@ pub fn require_admin_principal(
     let token = bearer.clone().or(cookie_token).unwrap_or_default();
 
     if token.is_empty() {
-        return Err(AppError::Unauthorized("Missing admin token".to_string()));
+        return Err(AppError::Unauthorized(crate::i18n::current_message(
+            "auth.missing_token",
+        )));
     }
 
     if bearer.is_none() {
-        enforce_csrf_same_origin(method, headers)?;
+        enforce_csrf_same_origin(state, method, headers)?;
     }
 
-    decode_admin_token(state, &token)
+    let principal = decode_admin_token(state, &token).await?;
+    tracing::Span::current().record("account", principal.account.as_str());
+    Ok(principal)
 }
 
-pub fn resolve_admin_account_from_public_marker(
+pub async fn resolve_admin_account_from_public_marker(
     state: &AppState,
     marker: Option<&str>,
 ) -> Option<String> {
@@ -550,41 +642,44 @@ pub fn resolve_admin_account_from_public_marker(
     if claims.account.trim().is_empty() {
         return None;
     }
+    if validate_claim_security_state(state, &claims).await.is_err() {
+        return None;
+    }
     Some(claims.account)
 }
 
-pub fn resolve_admin_identity_from_headers(
+pub async fn resolve_admin_identity_from_headers(
     state: &AppState,
     headers: &HeaderMap,
     marker_header: Option<&str>,
 ) -> bool {
-    if let Some(account) = resolve_admin_account_from_public_marker(state, marker_header) {
-        if !account.trim().is_empty() {
-            return true;
-        }
+    if let Some(account) = resolve_admin_account_from_public_marker(state, marker_header).await
+        && !account.trim().is_empty()
+    {
+        return true;
     }
 
     if let Some(marker_cookie) =
         get_cookie_value(headers.get(header::COOKIE), ADMIN_PUBLIC_MARKER_COOKIE_KEY)
+        && resolve_admin_account_from_public_marker(state, Some(&marker_cookie))
+            .await
+            .is_some()
     {
-        if resolve_admin_account_from_public_marker(state, Some(&marker_cookie)).is_some() {
-            return true;
-        }
+        return true;
     }
 
     if let Some(admin_token) = get_cookie_value(headers.get(header::COOKIE), ADMIN_TOKEN_COOKIE_KEY)
+        && decode_admin_token(state, &admin_token).await.is_ok()
     {
-        if decode_admin_token(state, &admin_token).is_ok() {
-            return true;
-        }
+        return true;
     }
 
     false
 }
 
-fn decode_admin_token(state: &AppState, token: &str) -> AppResult<AdminPrincipal> {
+async fn decode_admin_token(state: &AppState, token: &str) -> AppResult<AdminPrincipal> {
     let claims = decode_token_claims(&state.settings.admin_api_secret, token)
-        .map_err(|_| AppError::Unauthorized("Invalid admin token".to_string()))?;
+        .map_err(|_| AppError::Unauthorized(crate::i18n::current_message("auth.invalid_token")))?;
 
     if claims.client != state.settings.admin_api_client_id {
         return Err(AppError::Unauthorized(
@@ -597,44 +692,70 @@ fn decode_admin_token(state: &AppState, token: &str) -> AppResult<AdminPrincipal
         ));
     }
     if claims.exp <= Utc::now().timestamp() {
-        return Err(AppError::Unauthorized("Admin token expired".to_string()));
+        return Err(AppError::Unauthorized(crate::i18n::current_message(
+            "auth.token_expired",
+        )));
     }
+    let role = validate_claim_security_state(state, &claims).await?;
 
     Ok(AdminPrincipal {
         account: claims.account,
+        role,
         expires_at: claims.exp,
+        session_version: claims.session_version,
     })
 }
 
-async fn get_admin_credentials(state: &AppState) -> AppResult<(String, String)> {
-    let rows = sqlx::query(
-        "SELECT setting_key, setting_content FROM settings WHERE setting_key = ANY($1)",
+async fn validate_claim_security_state(
+    state: &AppState,
+    claims: &AdminTokenClaims,
+) -> AppResult<String> {
+    if state.security_store.is_token_revoked(&claims.jti).await? {
+        return Err(AppError::Unauthorized(crate::i18n::current_message(
+            "auth.token_revoked",
+        )));
+    }
+    let current_version = state
+        .security_store
+        .account_version(&claims.account)
+        .await?;
+    if current_version != claims.session_version {
+        return Err(AppError::Unauthorized(crate::i18n::current_message(
+            "auth.session_expired",
+        )));
+    }
+    let role = sqlx::query_scalar::<_, String>(
+        "SELECT role FROM admin_account WHERE account = $1 AND enabled = TRUE LIMIT 1",
     )
-    .bind(vec!["user_account", "user_account_password"])
-    .fetch_all(&state.db_pool)
+    .bind(&claims.account)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| AppError::internal(format!("Failed to validate admin account: {error}")))?
+    .ok_or_else(|| AppError::Unauthorized(crate::i18n::current_message("auth.account_disabled")))?;
+    Ok(role)
+}
+
+async fn get_admin_credentials(
+    state: &AppState,
+    requested_account: &str,
+) -> AppResult<Option<(String, String, String)>> {
+    let row = sqlx::query(
+        "SELECT account, password_hash, role FROM admin_account WHERE account = $1 AND enabled = TRUE LIMIT 1",
+    )
+    .bind(requested_account)
+    .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to load admin credentials: {error}")))?;
-
-    let mut account = String::new();
-    let mut password_hash = String::new();
-
-    for row in rows {
-        let key = row.try_get::<String, _>("setting_key").unwrap_or_default();
-        let value = row
-            .try_get::<Option<String>, _>("setting_content")
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if key == "user_account" {
-            account = value;
-        } else if key == "user_account_password" {
-            password_hash = value.to_lowercase();
-        }
-    }
-
-    Ok((account, password_hash))
+    Ok(row.map(|row| {
+        (
+            row.try_get::<String, _>("account").unwrap_or_default(),
+            row.try_get::<String, _>("password_hash")
+                .unwrap_or_default()
+                .to_lowercase(),
+            row.try_get::<String, _>("role")
+                .unwrap_or_else(|_| "viewer".to_string()),
+        )
+    }))
 }
 
 async fn get_install_status(state: &AppState) -> AppResult<InstallStatus> {
@@ -696,7 +817,17 @@ async fn get_install_status(state: &AppState) -> AppResult<InstallStatus> {
             .get("user_account_password")
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false);
-        installed = install_completed || (has_account && has_password);
+        let has_admin_account = if table_names.contains("admin_account") {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM admin_account WHERE enabled = TRUE)",
+            )
+            .fetch_one(&state.db_pool)
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        installed = install_completed || has_admin_account || (has_account && has_password);
 
         admin_manager_web = normalize_admin_manager_web_path(
             settings
@@ -727,7 +858,7 @@ async fn bootstrap_installation(
     state: &AppState,
     payload: AdminInstallRequest,
 ) -> AppResult<InstallStatus> {
-    startup::ensure_installation_schema_bootstrap(&state.db_pool)
+    crate::migrations::run(&state.db_pool)
         .await
         .map_err(|_| {
             AppError::Conflict(
@@ -845,6 +976,22 @@ async fn bootstrap_installation(
         AppError::internal(format!("Failed to start installation transaction: {error}"))
     })?;
 
+    sqlx::query(
+        r#"
+        INSERT INTO admin_account (account, password_hash, role, enabled)
+        VALUES ($1, $2, 'super_admin', TRUE)
+        ON CONFLICT (account)
+        DO UPDATE SET password_hash = EXCLUDED.password_hash,
+                      role = 'super_admin', enabled = TRUE,
+                      updated_at = CURRENT_TIMESTAMP
+        "#,
+    )
+    .bind(&account)
+    .bind(&password_hash)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| AppError::internal(format!("Failed to create admin account: {error}")))?;
+
     for (key, setting_type, value, description) in [
         (
             "user_account",
@@ -881,6 +1028,12 @@ async fn bootstrap_installation(
             "string",
             Some(site_title.clone()),
             Some("站点标题".to_string()),
+        ),
+        (
+            "site_language",
+            "string",
+            Some("zh-CN".to_string()),
+            Some("站点与默认邮件语言（zh-CN/en）".to_string()),
         ),
         (
             "site_sub_title",
@@ -1221,6 +1374,7 @@ fn create_admin_token(
     account: &str,
     expires_at: i64,
     token_type: &str,
+    session_version: u64,
 ) -> AppResult<String> {
     let now = Utc::now().timestamp();
     let claims = AdminTokenClaims {
@@ -1229,6 +1383,7 @@ fn create_admin_token(
         exp: expires_at,
         iat: now,
         jti: random_token_id(16),
+        session_version,
         token_type: token_type.to_string(),
     };
     encode_token_claims(&state.settings.admin_api_secret, &claims)
@@ -1276,7 +1431,14 @@ fn random_token_id(bytes: usize) -> String {
     URL_SAFE_NO_PAD.encode(raw)
 }
 
-fn is_request_secure(headers: &HeaderMap) -> bool {
+fn is_request_secure(cookie_secure: bool, trust_proxy_headers: bool, headers: &HeaderMap) -> bool {
+    if cookie_secure {
+        return true;
+    }
+    if !trust_proxy_headers {
+        return false;
+    }
+
     headers
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
@@ -1301,10 +1463,10 @@ fn build_cookie(
     domain: Option<&str>,
 ) -> String {
     let mut cookie = format!("{key}={value}; Path=/; Max-Age={}", max_age.max(0));
-    if let Some(domain) = domain {
-        if !domain.trim().is_empty() {
-            cookie.push_str(&format!("; Domain={}", domain.trim()));
-        }
+    if let Some(domain) = domain
+        && !domain.trim().is_empty()
+    {
+        cookie.push_str(&format!("; Domain={}", domain.trim()));
     }
     if let Some(same_site) = same_site {
         cookie.push_str(&format!("; SameSite={same_site}"));
@@ -1378,12 +1540,11 @@ fn normalize_request_host(value: Option<&str>) -> String {
     if host.is_empty() {
         return String::new();
     }
-    if host.starts_with('[') {
-        if let Some(end_index) = host.find(']') {
-            if end_index > 0 {
-                return host[1..end_index].to_string();
-            }
-        }
+    if host.starts_with('[')
+        && let Some(end_index) = host.find(']')
+        && end_index > 0
+    {
+        return host[1..end_index].to_string();
     }
     if host.matches(':').count() == 1 {
         return host
@@ -1419,17 +1580,25 @@ fn parse_cookie_domain_candidates(raw_value: &str) -> Vec<String> {
     parsed
 }
 
-fn resolve_cookie_domain(raw_setting: &str, headers: &HeaderMap) -> Option<String> {
+fn resolve_cookie_domain(
+    trust_proxy_headers: bool,
+    raw_setting: &str,
+    headers: &HeaderMap,
+) -> Option<String> {
     let candidates = parse_cookie_domain_candidates(raw_setting);
     if candidates.is_empty() {
         return None;
     }
 
-    let forwarded_host = extract_forwarded_value(
-        headers
-            .get("x-forwarded-host")
-            .and_then(|value| value.to_str().ok()),
-    );
+    let forwarded_host = if trust_proxy_headers {
+        extract_forwarded_value(
+            headers
+                .get("x-forwarded-host")
+                .and_then(|value| value.to_str().ok()),
+        )
+    } else {
+        String::new()
+    };
     let request_host = normalize_request_host(Some(&forwarded_host)).if_empty_then(|| {
         normalize_request_host(
             headers
@@ -1452,33 +1621,35 @@ fn resolve_cookie_domain(raw_setting: &str, headers: &HeaderMap) -> Option<Strin
 }
 
 fn build_delete_cookies(
+    state: &AppState,
     key: &str,
     secure: bool,
+    http_only: bool,
     raw_domain_setting: &str,
     headers: &HeaderMap,
 ) -> Vec<String> {
-    let mut cookies = vec![
-        build_cookie(key, "", 0, false, false, Some("lax"), None),
-        build_cookie(key, "", 0, secure, false, Some("lax"), None),
-    ];
+    let mut cookies = vec![build_cookie(
+        key,
+        "",
+        0,
+        secure,
+        http_only,
+        Some("lax"),
+        None,
+    )];
 
-    let matched_domain = resolve_cookie_domain(raw_domain_setting, headers);
+    let matched_domain = resolve_cookie_domain(
+        state.settings.trust_proxy_headers,
+        raw_domain_setting,
+        headers,
+    );
     if let Some(domain) = matched_domain {
         cookies.push(build_cookie(
             key,
             "",
             0,
-            false,
-            false,
-            Some("lax"),
-            Some(&domain),
-        ));
-        cookies.push(build_cookie(
-            key,
-            "",
-            0,
             secure,
-            false,
+            http_only,
             Some("lax"),
             Some(&domain),
         ));
@@ -1490,17 +1661,8 @@ fn build_delete_cookies(
             key,
             "",
             0,
-            false,
-            false,
-            Some("lax"),
-            Some(&domain),
-        ));
-        cookies.push(build_cookie(
-            key,
-            "",
-            0,
             secure,
-            false,
+            http_only,
             Some("lax"),
             Some(&domain),
         ));
@@ -1509,19 +1671,24 @@ fn build_delete_cookies(
     cookies
 }
 
-fn request_origin(headers: &HeaderMap) -> String {
-    let forwarded_proto = extract_forwarded_value(
-        headers
-            .get("x-forwarded-proto")
-            .and_then(|value| value.to_str().ok()),
-    )
-    .to_lowercase();
-
-    let forwarded_host = extract_forwarded_value(
-        headers
-            .get("x-forwarded-host")
-            .and_then(|value| value.to_str().ok()),
-    );
+fn request_origin(trust_proxy_headers: bool, headers: &HeaderMap) -> String {
+    let (forwarded_proto, forwarded_host) = if trust_proxy_headers {
+        (
+            extract_forwarded_value(
+                headers
+                    .get("x-forwarded-proto")
+                    .and_then(|value| value.to_str().ok()),
+            )
+            .to_lowercase(),
+            extract_forwarded_value(
+                headers
+                    .get("x-forwarded-host")
+                    .and_then(|value| value.to_str().ok()),
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
 
     let host = if !forwarded_host.is_empty() {
         forwarded_host
@@ -1569,7 +1736,11 @@ fn origin_from_header(value: &str) -> String {
     }
 }
 
-fn enforce_csrf_same_origin(method: &Method, headers: &HeaderMap) -> AppResult<()> {
+fn enforce_csrf_same_origin(
+    state: &AppState,
+    method: &Method,
+    headers: &HeaderMap,
+) -> AppResult<()> {
     if matches!(
         *method,
         Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
@@ -1577,7 +1748,7 @@ fn enforce_csrf_same_origin(method: &Method, headers: &HeaderMap) -> AppResult<(
         return Ok(());
     }
 
-    let expected_origin = request_origin(headers);
+    let expected_origin = request_origin(state.settings.trust_proxy_headers, headers);
     if expected_origin.is_empty() {
         return Ok(());
     }
@@ -1597,21 +1768,25 @@ fn enforce_csrf_same_origin(method: &Method, headers: &HeaderMap) -> AppResult<(
 
     if !origin_header.is_empty() {
         if origin_from_header(&origin_header) != expected_origin {
-            return Err(AppError::Forbidden("CSRF origin mismatch".to_string()));
+            return Err(AppError::Forbidden(crate::i18n::current_message(
+                "auth.csrf_mismatch",
+            )));
         }
         return Ok(());
     }
 
     if !referer_header.is_empty() {
         if origin_from_header(&referer_header) != expected_origin {
-            return Err(AppError::Forbidden("CSRF referer mismatch".to_string()));
+            return Err(AppError::Forbidden(crate::i18n::current_message(
+                "auth.csrf_mismatch",
+            )));
         }
         return Ok(());
     }
 
-    Err(AppError::Forbidden(
-        "Missing CSRF origin headers".to_string(),
-    ))
+    Err(AppError::Forbidden(crate::i18n::current_message(
+        "auth.csrf_missing",
+    )))
 }
 
 trait StringExt {
@@ -1621,5 +1796,108 @@ trait StringExt {
 impl StringExt for String {
     fn if_empty_then(self, f: impl FnOnce() -> String) -> String {
         if self.is_empty() { f() } else { self }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue, header};
+    use chrono::Utc;
+
+    use super::{
+        AdminTokenClaims, build_cookie, decode_token_claims, encode_token_claims,
+        hash_admin_password_for_setting, is_request_secure, request_origin, resolve_cookie_domain,
+        verify_admin_password,
+    };
+
+    #[test]
+    fn forwarded_proto_only_marks_cookie_secure_when_proxy_is_trusted() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+
+        assert!(!is_request_secure(false, false, &headers));
+        assert!(is_request_secure(false, true, &headers));
+        assert!(is_request_secure(true, false, &HeaderMap::new()));
+    }
+
+    #[test]
+    fn forwarded_host_only_affects_cookie_domain_when_proxy_is_trusted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("internal:7878"));
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("admin.example.com"),
+        );
+
+        assert_eq!(resolve_cookie_domain(false, "example.com", &headers), None);
+        assert_eq!(
+            resolve_cookie_domain(true, "example.com", &headers),
+            Some("example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn forwarded_origin_only_applies_when_proxy_is_trusted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("internal:7878"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("admin.example.com"),
+        );
+
+        assert_eq!(request_origin(false, &headers), "http://internal:7878");
+        assert_eq!(request_origin(true, &headers), "https://admin.example.com");
+    }
+
+    #[test]
+    fn admin_cookie_attributes_are_stable_for_creation_and_deletion() {
+        let created = build_cookie("token", "value", 300, true, true, Some("lax"), None);
+        let deleted = build_cookie("token", "", 0, true, true, Some("lax"), None);
+
+        for attribute in ["Path=/", "SameSite=lax", "HttpOnly", "Secure"] {
+            assert!(created.contains(attribute));
+            assert!(deleted.contains(attribute));
+        }
+        assert!(deleted.contains("Max-Age=0"));
+    }
+
+    #[test]
+    fn token_signature_round_trip_and_tamper_rejection() {
+        let claims = AdminTokenClaims {
+            account: "admin".to_string(),
+            client: "nehex-admin".to_string(),
+            exp: Utc::now().timestamp() + 300,
+            iat: Utc::now().timestamp(),
+            jti: "test-jti".to_string(),
+            session_version: 4,
+            token_type: "admin_session".to_string(),
+        };
+        let token = encode_token_claims("test-secret", &claims).unwrap();
+        let decoded = decode_token_claims("test-secret", &token).unwrap();
+        assert_eq!(decoded.account, "admin");
+        assert_eq!(decoded.session_version, 4);
+
+        let mut tampered = token.into_bytes();
+        let index = tampered.len() - 1;
+        tampered[index] = if tampered[index] == b'A' { b'B' } else { b'A' };
+        assert!(decode_token_claims("test-secret", &String::from_utf8(tampered).unwrap()).is_err());
+        assert!(
+            decode_token_claims(
+                "wrong-secret",
+                &encode_token_claims("test-secret", &claims).unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn password_hash_round_trip_rejects_wrong_password() {
+        let hash = hash_admin_password_for_setting("Strong-Password-42!");
+        assert_eq!(
+            verify_admin_password("Strong-Password-42!", &hash),
+            (true, false)
+        );
+        assert_eq!(verify_admin_password("wrong", &hash), (false, false));
     }
 }

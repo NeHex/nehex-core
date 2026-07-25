@@ -184,9 +184,11 @@ where
     )
     .bind(&normalized_resource)
     .bind(&normalized_action)
-    .bind(serde_json::to_string(&normalized_ids).map_err(|error| {
-        AppError::internal(format!("Failed to serialize change ids: {error}"))
-    })?)
+    .bind(
+        serde_json::to_string(&normalized_ids).map_err(|error| {
+            AppError::internal(format!("Failed to serialize change ids: {error}"))
+        })?,
+    )
     .fetch_one(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to append content change log: {error}")))?;

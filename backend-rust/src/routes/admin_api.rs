@@ -4,9 +4,11 @@ use axum::{
     routing::{delete, get, post, put},
 };
 
+use crate::audit_log;
 use crate::routes::{
-    admin_ai, admin_auth, admin_backup, admin_comments, admin_content, admin_dashboard, admin_developer,
-    admin_friends, admin_mail, admin_media, admin_settings,
+    admin_accounts, admin_ai, admin_auth, admin_backup, admin_comments, admin_content,
+    admin_content_lifecycle, admin_dashboard, admin_developer, admin_friends, admin_mail,
+    admin_media, admin_privacy, admin_settings, background_jobs,
 };
 use crate::state::AppState;
 
@@ -72,6 +74,27 @@ pub fn router() -> Router<AppState> {
                 .put(admin_content::admin_update_project)
                 .delete(admin_content::admin_delete_project),
         )
+        .route("/content/trash", get(admin_content_lifecycle::list_trash))
+        .route(
+            "/content/{resource}/{resource_id}/schedule",
+            put(admin_content_lifecycle::update_schedule),
+        )
+        .route(
+            "/content/{resource}/{resource_id}/restore",
+            post(admin_content_lifecycle::restore_from_trash),
+        )
+        .route(
+            "/content/{resource}/{resource_id}/purge",
+            delete(admin_content_lifecycle::purge_content),
+        )
+        .route(
+            "/content/{resource}/{resource_id}/versions",
+            get(admin_content_lifecycle::list_versions),
+        )
+        .route(
+            "/content/{resource}/{resource_id}/versions/{version_id}/restore",
+            post(admin_content_lifecycle::restore_version),
+        )
         .route(
             "/comments",
             get(admin_comments::admin_list_comments).post(admin_comments::admin_create_comment),
@@ -121,12 +144,28 @@ pub fn router() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(IMAGE_UPLOAD_BODY_LIMIT_BYTES)),
         )
         .route(
+            "/media/direct-upload",
+            post(admin_media::admin_create_direct_upload),
+        )
+        .route(
+            "/media/direct-upload/complete",
+            post(admin_media::admin_complete_direct_upload),
+        )
+        .route(
+            "/media/direct-upload/complete/jobs",
+            post(admin_media::admin_complete_direct_upload_job),
+        )
+        .route(
             "/media/images/move",
             post(admin_media::admin_move_media_images),
         )
         .route(
             "/media/images/{image_id}",
             delete(admin_media::admin_delete_media_image),
+        )
+        .route(
+            "/media/images/{image_id}/visibility",
+            put(admin_media::admin_update_media_image_visibility),
         )
         .route(
             "/storage/upload",
@@ -144,6 +183,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/ai/article-summary",
             post(admin_ai::admin_generate_article_summary),
+        )
+        .route(
+            "/ai/article-summary/jobs",
+            post(admin_ai::admin_generate_article_summary_job),
+        )
+        .route(
+            "/developer/cli/confirm",
+            post(admin_developer::admin_confirm_developer_cli),
         )
         .route(
             "/developer/cli/execute",
@@ -179,10 +226,15 @@ pub fn router() -> Router<AppState> {
             "/backups",
             get(admin_backup::admin_list_backups).post(admin_backup::admin_create_backup),
         )
+        .route("/backups/jobs", post(admin_backup::admin_create_backup_job))
         .route(
             "/backups/upload-restore",
             post(admin_backup::admin_upload_and_restore_backup)
                 .layer(DefaultBodyLimit::max(BACKUP_UPLOAD_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/backups/restore-jobs",
+            get(admin_backup::admin_list_backup_restore_jobs),
         )
         .route(
             "/backups/{filename}",
@@ -201,4 +253,24 @@ pub fn router() -> Router<AppState> {
             post(admin_mail::admin_test_mail_smtp),
         )
         .route("/mail-logs", get(admin_mail::admin_list_mail_logs))
+        .route("/audit-logs", get(audit_log::list))
+        .route("/jobs", get(background_jobs::list_jobs))
+        .route(
+            "/jobs/{job_id}",
+            get(background_jobs::get_job).delete(background_jobs::cancel_job),
+        )
+        .route("/privacy/export", get(admin_privacy::export_by_email))
+        .route(
+            "/privacy/anonymize",
+            post(admin_privacy::anonymize_by_email),
+        )
+        .route("/privacy/retention", post(admin_privacy::apply_retention))
+        .route(
+            "/admin-accounts",
+            get(admin_accounts::list).post(admin_accounts::create),
+        )
+        .route(
+            "/admin-accounts/{account_id}",
+            put(admin_accounts::update).delete(admin_accounts::delete_account),
+        )
 }

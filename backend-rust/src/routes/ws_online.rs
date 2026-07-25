@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -8,8 +9,9 @@ use std::{
 
 use axum::{
     Router,
-    extract::{Query, State, ws::Message, ws::WebSocket, ws::WebSocketUpgrade},
-    response::IntoResponse,
+    extract::{ConnectInfo, Query, State, ws::Message, ws::WebSocket, ws::WebSocketUpgrade},
+    http::HeaderMap,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -17,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, mpsc};
 
-use crate::state::AppState;
+use crate::{client_ip, error::AppError, state::AppState, websocket_limits::WebSocketPermit};
 
 #[derive(Default)]
 pub struct OnlinePresenceHub {
@@ -115,35 +117,89 @@ pub fn router() -> Router<AppState> {
 async fn online_presence_websocket(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     Query(query): Query<OnlinePresenceQuery>,
-) -> impl IntoResponse {
+) -> Response {
     let page_key =
         normalize_online_page_key(query.page_path.as_deref(), query.page_full.as_deref());
     let hub = state.online_presence_hub.clone();
+    let ip = client_ip::resolve(&headers, remote_addr, state.settings.trust_proxy_headers);
+    let Some(permit) = state.websocket_limiter.try_acquire(
+        ip,
+        state.settings.websocket_max_connections,
+        state.settings.websocket_max_connections_per_ip,
+    ) else {
+        return AppError::TooManyRequests("WebSocket connection limit exceeded".to_string())
+            .into_response();
+    };
+    let idle_timeout = state.settings.websocket_idle_timeout_seconds;
+    let max_message_bytes = state.settings.websocket_max_message_bytes;
 
-    ws.on_upgrade(move |socket| async move {
-        handle_socket(socket, hub, page_key).await;
-    })
+    ws.max_message_size(max_message_bytes)
+        .on_upgrade(move |socket| async move {
+            handle_socket(
+                socket,
+                hub,
+                page_key,
+                permit,
+                idle_timeout,
+                max_message_bytes,
+            )
+            .await;
+        })
+        .into_response()
 }
 
-async fn handle_socket(socket: WebSocket, hub: Arc<OnlinePresenceHub>, page_key: String) {
+async fn handle_socket(
+    socket: WebSocket,
+    hub: Arc<OnlinePresenceHub>,
+    page_key: String,
+    _permit: WebSocketPermit,
+    idle_timeout_seconds: u64,
+    max_message_bytes: usize,
+) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Value>(64);
 
     let connection_id = hub.connect(page_key.clone(), tx).await;
+    let ping_interval_seconds = (idle_timeout_seconds.max(3) / 3).max(1);
 
     let writer = tokio::spawn(async move {
-        while let Some(payload) = rx.recv().await {
-            let text = payload.to_string();
-            if sink.send(Message::Text(text.into())).await.is_err() {
-                break;
+        let mut heartbeat =
+            tokio::time::interval(std::time::Duration::from_secs(ping_interval_seconds));
+        heartbeat.tick().await;
+        loop {
+            tokio::select! {
+                payload = rx.recv() => {
+                    let Some(payload) = payload else { break; };
+                    if sink.send(Message::Text(payload.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
-    while let Some(message) = stream.next().await {
+    loop {
+        let message = match tokio::time::timeout(
+            std::time::Duration::from_secs(idle_timeout_seconds.max(1)),
+            stream.next(),
+        )
+        .await
+        {
+            Ok(Some(message)) => message,
+            Ok(None) | Err(_) => break,
+        };
         match message {
             Ok(Message::Close(_)) => break,
+            Ok(Message::Text(value)) if value.len() > max_message_bytes => break,
+            Ok(Message::Binary(value)) if value.len() > max_message_bytes => break,
             Ok(_) => {}
             Err(_) => break,
         }

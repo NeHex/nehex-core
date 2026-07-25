@@ -1,12 +1,19 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
+
+const CACHE_SCHEMA_VERSION: &str = "v1";
+const DEFAULT_MAX_VALUE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct RedisCacheSettings {
@@ -22,6 +29,25 @@ pub struct RuntimeCache {
     max_entries: usize,
     memory: Arc<RwLock<HashMap<String, CacheEntry>>>,
     redis: Option<Arc<RedisCacheBackend>>,
+    max_value_bytes: usize,
+    stats: Arc<CacheStats>,
+    flights: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+}
+
+#[derive(Default)]
+struct CacheStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    redis_fallbacks: AtomicU64,
+    rejected_values: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CacheStatsSnapshot {
+    pub hits: u64,
+    pub misses: u64,
+    pub redis_fallbacks: u64,
+    pub rejected_values: u64,
 }
 
 #[derive(Clone)]
@@ -46,6 +72,9 @@ impl RuntimeCache {
             max_entries: max_entries.max(1),
             memory: Arc::new(RwLock::new(HashMap::new())),
             redis: None,
+            max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
+            stats: Arc::new(CacheStats::default()),
+            flights: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -60,6 +89,23 @@ impl RuntimeCache {
                     next_retry_at: None,
                 }),
             })),
+            max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
+            stats: Arc::new(CacheStats::default()),
+            flights: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_max_value_bytes(mut self, max_value_bytes: usize) -> Self {
+        self.max_value_bytes = max_value_bytes.max(1024);
+        self
+    }
+
+    pub fn stats(&self) -> CacheStatsSnapshot {
+        CacheStatsSnapshot {
+            hits: self.stats.hits.load(Ordering::Relaxed),
+            misses: self.stats.misses.load(Ordering::Relaxed),
+            redis_fallbacks: self.stats.redis_fallbacks.load(Ordering::Relaxed),
+            rejected_values: self.stats.rejected_values.load(Ordering::Relaxed),
         }
     }
 
@@ -67,16 +113,23 @@ impl RuntimeCache {
     where
         T: DeserializeOwned + Clone + Send + Sync + 'static,
     {
+        let key = versioned_key(key);
         if let Some(redis) = &self.redis {
-            if let Ok(payload) = redis.get(key).await {
+            if let Ok(payload) = redis.get(&key).await {
                 if let Some(payload) = payload {
-                    return decode_payload::<T>(&payload);
+                    let decoded = decode_payload::<T>(&payload);
+                    self.record_lookup(decoded.is_some());
+                    return decoded;
                 }
+                self.record_lookup(false);
                 return None;
             }
+            self.stats.redis_fallbacks.fetch_add(1, Ordering::Relaxed);
         }
 
-        self.get_from_memory(key).await
+        let value = self.get_from_memory(&key).await;
+        self.record_lookup(value.is_some());
+        value
     }
 
     pub async fn set<T>(&self, key: impl Into<String>, value: T, ttl_seconds: u64)
@@ -86,31 +139,75 @@ impl RuntimeCache {
         let Some(payload) = encode_payload(&value) else {
             return;
         };
+        if payload.len() > self.max_value_bytes {
+            self.stats.rejected_values.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                cache_value_bytes = payload.len(),
+                max_cache_value_bytes = self.max_value_bytes,
+                "cache value rejected because it exceeds the configured size limit"
+            );
+            return;
+        }
 
         let ttl = ttl_seconds.max(1);
-        let key = key.into();
+        let key = versioned_key(&key.into());
 
-        if let Some(redis) = &self.redis {
-            if redis.set(&key, &payload, ttl).await.is_ok() {
-                self.delete_from_memory(&key).await;
-                return;
-            }
+        if let Some(redis) = &self.redis
+            && redis.set(&key, &payload, ttl).await.is_ok()
+        {
+            self.delete_from_memory(&key).await;
+            return;
         }
 
         self.set_to_memory(key, payload, ttl).await;
     }
 
+    pub async fn get_or_load<T, F, Fut>(&self, key: &str, ttl_seconds: u64, loader: F) -> T
+    where
+        T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        if let Some(value) = self.get::<T>(key).await {
+            return value;
+        }
+
+        let versioned = versioned_key(key);
+        let flight = {
+            let mut guard = self.flights.lock().await;
+            guard
+                .entry(versioned.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let flight_guard = flight.lock().await;
+
+        if let Some(value) = self.get::<T>(key).await {
+            drop(flight_guard);
+            self.remove_flight_if_idle(&versioned, &flight).await;
+            return value;
+        }
+
+        let value = loader().await;
+        self.set(key, value.clone(), ttl_seconds).await;
+        drop(flight_guard);
+        self.remove_flight_if_idle(&versioned, &flight).await;
+        value
+    }
+
     pub async fn delete(&self, key: &str) {
-        self.delete_from_memory(key).await;
+        let key = versioned_key(key);
+        self.delete_from_memory(&key).await;
         if let Some(redis) = &self.redis {
-            let _ = redis.delete(key).await;
+            let _ = redis.delete(&key).await;
         }
     }
 
     pub async fn delete_prefix(&self, prefix: &str) {
-        self.delete_prefix_from_memory(prefix).await;
+        let prefix = versioned_key(prefix);
+        self.delete_prefix_from_memory(&prefix).await;
         if let Some(redis) = &self.redis {
-            let _ = redis.delete_prefix(prefix).await;
+            let _ = redis.delete_prefix(&prefix).await;
         }
     }
 
@@ -177,6 +274,21 @@ impl RuntimeCache {
         let mut guard = self.memory.write().await;
         guard.clear();
     }
+
+    fn record_lookup(&self, hit: bool) {
+        if hit {
+            self.stats.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.stats.misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    async fn remove_flight_if_idle(&self, key: &str, flight: &Arc<Mutex<()>>) {
+        let mut guard = self.flights.lock().await;
+        if Arc::strong_count(flight) == 2 {
+            guard.remove(key);
+        }
+    }
 }
 
 impl RedisCacheBackend {
@@ -242,7 +354,7 @@ impl RedisCacheBackend {
     }
 
     async fn clear(&self) -> Result<(), ()> {
-        self.delete_by_pattern(&format!("{}*", self.settings.prefix))
+        self.delete_by_pattern(&redis_cache_clear_pattern(&self.settings.prefix))
             .await
     }
 
@@ -365,6 +477,14 @@ where
     serde_json::from_slice(payload).ok()
 }
 
+fn versioned_key(key: &str) -> String {
+    format!("{CACHE_SCHEMA_VERSION}:{}", key.trim_start_matches(':'))
+}
+
+fn redis_cache_clear_pattern(prefix: &str) -> String {
+    format!("{prefix}{CACHE_SCHEMA_VERSION}:*")
+}
+
 fn purge_expired_locked(store: &mut HashMap<String, CacheEntry>, now: Instant) {
     let expired = store
         .iter()
@@ -390,7 +510,22 @@ fn evict_one_locked(store: &mut HashMap<String, CacheEntry>) {
 
 #[cfg(test)]
 mod tests {
-    use super::RuntimeCache;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    use super::{RuntimeCache, redis_cache_clear_pattern};
+
+    #[test]
+    fn redis_clear_pattern_does_not_include_security_namespace() {
+        assert_eq!(
+            redis_cache_clear_pattern("nehex:cache:"),
+            "nehex:cache:v1:*"
+        );
+        assert!(!redis_cache_clear_pattern("nehex:cache:").contains("security"));
+    }
 
     #[tokio::test]
     async fn memory_cache_set_get_delete_prefix() {
@@ -419,5 +554,30 @@ mod tests {
         assert_eq!(cache.get::<i64>("ttl:key").await, Some(42));
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         assert!(cache.get::<i64>("ttl:key").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_or_load_coalesces_concurrent_misses() {
+        let cache = RuntimeCache::new(8);
+        let loads = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let cache = cache.clone();
+            let loads = loads.clone();
+            tasks.push(tokio::spawn(async move {
+                cache
+                    .get_or_load("hot:key", 30, || async move {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        42_i64
+                    })
+                    .await
+            }));
+        }
+
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), 42);
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
     }
 }

@@ -1,0 +1,43 @@
+services:
+  mailpit:
+    image: axllent/mailpit:v1.27
+    ports:
+      - "127.0.0.1:${MOCK_SMTP_PORT:-11025}:1025"
+      - "127.0.0.1:${MOCK_MAIL_UI_PORT:-18025}:8025"
+
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: nehex-test-access
+      MINIO_ROOT_PASSWORD: nehex-test-secret-0123456789
+    ports:
+      - "127.0.0.1:${MOCK_S3_PORT:-19000}:9000"
+      - "127.0.0.1:${MOCK_S3_CONSOLE_PORT:-19001}:9001"
+    volumes:
+      - nehex-mock-minio-data:/data
+
+  minio-init:
+    image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z
+    depends_on:
+      - minio
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        until mc alias set local http://minio:9000 nehex-test-access nehex-test-secret-0123456789; do sleep 1; done;
+        mc mb --ignore-existing local/nehex-test;
+        mc anonymous set none local/nehex-test
+
+  ai-mock:
+    image: node:22-alpine
+    working_dir: /mock
+    command: ["node", "/mock/ai-provider.mjs"]
+    environment:
+      PORT: "8080"
+    ports:
+      - "127.0.0.1:${MOCK_AI_PORT:-18080}:8080"
+    volumes:
+      - ./scripts/mocks:/mock:ro
+
+volumes:
+  nehex-mock-minio-data:

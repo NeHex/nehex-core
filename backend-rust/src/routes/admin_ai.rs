@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use axum::{
     Json,
@@ -7,26 +7,19 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::Row;
+use sha2::{Digest, Sha256};
 
 use crate::{
+    background_job_service,
     error::{AppError, AppResult},
+    settings_repository::{self, keys},
     state::AppState,
 };
 
 use super::admin_auth;
 
-const AI_ENABLED_KEY: &str = "ai_enabled";
-const AI_PROVIDER_KEY: &str = "ai_provider";
-const AI_BASE_URL_KEY: &str = "ai_base_url";
-const AI_API_KEY_KEY: &str = "ai_api_key";
-const AI_MODEL_KEY: &str = "ai_model";
-const AI_ARTICLE_SUMMARY_ENABLED_KEY: &str = "ai_article_summary_enabled";
-const AI_ARTICLE_SUMMARY_PROMPT_KEY: &str = "ai_article_summary_prompt";
-const AI_LEGACY_SYSTEM_PROMPT_KEY: &str = "ai_system_prompt";
 const AI_REQUEST_TIMEOUT_SECONDS: u64 = 45;
-const DEFAULT_ARTICLE_SUMMARY_PROMPT: &str =
-    "这是我写的一篇文章，希望你可以彻底读懂然后总结出来，总结内容最好控制在50字左右，文章内容: {article_content}";
+const DEFAULT_ARTICLE_SUMMARY_PROMPT: &str = "这是我写的一篇文章，希望你可以彻底读懂然后总结出来，总结内容最好控制在50字左右，文章内容: {article_content}";
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 
 #[derive(Deserialize)]
@@ -60,14 +53,55 @@ pub async fn admin_generate_article_summary(
     headers: HeaderMap,
     Json(payload): Json<AdminArticleSummaryGenerateRequest>,
 ) -> AppResult<Json<AdminArticleSummaryGenerateResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let summary = generate_article_summary(&state, payload.article_content).await?;
 
-    let article_content = payload.article_content.trim().to_string();
+    Ok(Json(AdminArticleSummaryGenerateResponse {
+        data: AdminArticleSummaryGenerateData { summary },
+    }))
+}
+
+pub async fn admin_generate_article_summary_job(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    Json(payload): Json<AdminArticleSummaryGenerateRequest>,
+) -> AppResult<Json<background_job_service::BackgroundJobCreatedResponse>> {
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let article_content = payload.article_content;
+    let dedupe_key = format!(
+        "ai-summary:{}:{}",
+        principal.account,
+        hex::encode(Sha256::digest(article_content.as_bytes()))
+    );
+    let job_id = background_job_service::spawn(
+        &state,
+        "ai.article_summary",
+        &principal.account,
+        background_job_service::JobOptions {
+            max_attempts: 3,
+            dedupe_key: Some(dedupe_key),
+        },
+        move |state| {
+            let article_content = article_content.clone();
+            Box::pin(async move {
+                let summary = generate_article_summary(&state, article_content).await?;
+                Ok(serde_json::json!({ "summary": summary }))
+            })
+        },
+    )
+    .await?;
+
+    Ok(Json(background_job_service::created_response(job_id)))
+}
+
+async fn generate_article_summary(state: &AppState, article_content: String) -> AppResult<String> {
+    let article_content = article_content.trim().to_string();
     if article_content.is_empty() {
         return Err(AppError::Unprocessable("文章内容不能为空".to_string()));
     }
 
-    let settings = load_ai_runtime_settings(&state).await?;
+    let settings = load_ai_runtime_settings(state).await?;
     if !settings.enabled {
         return Err(AppError::Unprocessable("AI 功能未启用".to_string()));
     }
@@ -93,63 +127,35 @@ pub async fn admin_generate_article_summary(
         return Err(AppError::internal("AI 返回内容为空".to_string()));
     }
 
-    Ok(Json(AdminArticleSummaryGenerateResponse {
-        data: AdminArticleSummaryGenerateData {
-            summary: summary.trim().to_string(),
-        },
-    }))
+    Ok(summary.trim().to_string())
 }
 
 async fn load_ai_runtime_settings(state: &AppState) -> AppResult<AiRuntimeSettings> {
-    let keys = vec![
-        AI_ENABLED_KEY.to_string(),
-        AI_PROVIDER_KEY.to_string(),
-        AI_BASE_URL_KEY.to_string(),
-        AI_API_KEY_KEY.to_string(),
-        AI_MODEL_KEY.to_string(),
-        AI_ARTICLE_SUMMARY_ENABLED_KEY.to_string(),
-        AI_ARTICLE_SUMMARY_PROMPT_KEY.to_string(),
-        AI_LEGACY_SYSTEM_PROMPT_KEY.to_string(),
-    ];
-
-    let rows = sqlx::query(
-        r#"
-        SELECT setting_key, setting_type::text AS setting_type, setting_content
-        FROM settings
-        WHERE setting_key = ANY($1)
-        "#,
+    let settings = settings_repository::load(
+        &state.db_pool,
+        &[
+            keys::AI_ENABLED,
+            keys::AI_PROVIDER,
+            keys::AI_BASE_URL,
+            keys::AI_API_KEY,
+            keys::AI_MODEL,
+            keys::AI_ARTICLE_SUMMARY_ENABLED,
+            keys::AI_ARTICLE_SUMMARY_PROMPT,
+            keys::AI_LEGACY_SYSTEM_PROMPT,
+        ],
     )
-    .bind(keys)
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|error| AppError::internal(format!("Failed to load ai settings: {error}")))?;
+    .await?;
 
-    let mut map = HashMap::<String, (String, String)>::new();
-    for row in rows {
-        let key = row.try_get::<String, _>("setting_key").unwrap_or_default();
-        let setting_type = row
-            .try_get::<String, _>("setting_type")
-            .unwrap_or_else(|_| "string".to_string())
-            .to_lowercase();
-        let setting_content = row
-            .try_get::<Option<String>, _>("setting_content")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        map.insert(key, (setting_type, setting_content));
-    }
-
-    let enabled = read_bool_setting(&map, AI_ENABLED_KEY, false);
-    let provider = read_string_setting(&map, AI_PROVIDER_KEY, "openai");
-    let base_url = read_string_setting(&map, AI_BASE_URL_KEY, "");
-    let api_key = read_string_setting(&map, AI_API_KEY_KEY, "");
-    let model = read_string_setting(&map, AI_MODEL_KEY, "");
-    let article_summary_enabled =
-        read_bool_setting(&map, AI_ARTICLE_SUMMARY_ENABLED_KEY, false);
+    let enabled = settings.boolean(keys::AI_ENABLED, false);
+    let provider = settings.string(keys::AI_PROVIDER, "openai");
+    let base_url = settings.string(keys::AI_BASE_URL, "");
+    let api_key = settings.string(keys::AI_API_KEY, "");
+    let model = settings.string(keys::AI_MODEL, "");
+    let article_summary_enabled = settings.boolean(keys::AI_ARTICLE_SUMMARY_ENABLED, false);
     let article_summary_prompt = {
-        let text = read_string_setting(&map, AI_ARTICLE_SUMMARY_PROMPT_KEY, "");
+        let text = settings.string(keys::AI_ARTICLE_SUMMARY_PROMPT, "");
         if text.is_empty() {
-            let legacy = read_string_setting(&map, AI_LEGACY_SYSTEM_PROMPT_KEY, "");
+            let legacy = settings.string(keys::AI_LEGACY_SYSTEM_PROMPT, "");
             if legacy.is_empty() {
                 DEFAULT_ARTICLE_SUMMARY_PROMPT.to_string()
             } else {
@@ -171,50 +177,13 @@ async fn load_ai_runtime_settings(state: &AppState) -> AppResult<AiRuntimeSettin
     })
 }
 
-fn read_string_setting(
-    settings: &HashMap<String, (String, String)>,
-    key: &str,
-    fallback: &str,
-) -> String {
-    settings
-        .get(key)
-        .map(|(_, content)| content.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| fallback.to_string())
-}
-
-fn read_bool_setting(
-    settings: &HashMap<String, (String, String)>,
-    key: &str,
-    fallback: bool,
-) -> bool {
-    let Some((setting_type, content)) = settings.get(key) else {
-        return fallback;
-    };
-
-    if setting_type == "boolean" {
-        return matches!(
-            content.trim().to_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        );
-    }
-
-    matches!(
-        content.trim().to_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 async fn request_summary_from_provider(
     settings: &AiRuntimeSettings,
     prompt: &str,
 ) -> AppResult<String> {
     let provider = settings.provider.trim().to_lowercase();
-    let use_anthropic = provider == "anthropic"
-        || settings
-            .base_url
-            .to_lowercase()
-            .contains("anthropic");
+    let use_anthropic =
+        provider == "anthropic" || settings.base_url.to_lowercase().contains("anthropic");
 
     if use_anthropic {
         request_anthropic_summary(settings, prompt).await

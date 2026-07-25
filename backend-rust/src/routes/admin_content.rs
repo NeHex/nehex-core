@@ -9,11 +9,13 @@ use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    api_response::Pagination,
     error::{AppError, AppResult},
     state::AppState,
+    text::{normalize_optional_text, normalize_required_text},
 };
 
-use super::{admin_auth, sync_api};
+use super::{admin_auth, admin_content_lifecycle, sync_api};
 
 const ARTICLES_CACHE_KEY: &str = "articles:list";
 const DAILIES_CACHE_KEY: &str = "dailies:list";
@@ -28,17 +30,10 @@ pub struct AdminActionResponse {
     message: String,
 }
 
-#[derive(Serialize)]
-struct AdminPagination {
-    page: i64,
-    size: i64,
-    total: i64,
-    total_pages: i64,
-}
-
 #[derive(sqlx::FromRow, Serialize)]
 struct ArticleItem {
     id: i64,
+    version: String,
     title: String,
     #[serde(rename = "articleTopImage")]
     article_top_image: Option<String>,
@@ -60,7 +55,7 @@ struct ArticleItem {
 #[derive(Serialize)]
 pub struct AdminArticleListResponse {
     data: Vec<ArticleItem>,
-    pagination: AdminPagination,
+    pagination: Pagination,
 }
 
 #[derive(Serialize)]
@@ -71,6 +66,7 @@ pub struct AdminArticleDetailResponse {
 #[derive(sqlx::FromRow, Serialize)]
 struct DailyItem {
     id: i64,
+    version: String,
     title: String,
     content: Option<String>,
     create_time: NaiveDateTime,
@@ -94,6 +90,7 @@ pub struct AdminDailyDetailResponse {
 #[derive(sqlx::FromRow, Serialize)]
 struct AlbumItem {
     id: i64,
+    version: String,
     title: String,
     cover: Option<String>,
     #[serde(rename = "class")]
@@ -117,6 +114,7 @@ pub struct AdminAlbumDetailResponse {
 #[derive(sqlx::FromRow, Serialize)]
 struct PageItem {
     id: i64,
+    version: String,
     page_key: String,
     title: String,
     cover_image: Option<String>,
@@ -140,6 +138,7 @@ pub struct AdminPageDetailResponse {
 #[derive(sqlx::FromRow, Serialize)]
 struct ProjectItem {
     id: i64,
+    version: String,
     title: String,
     cover: Option<String>,
     category: Option<String>,
@@ -172,6 +171,7 @@ pub struct PaginationQuery {
 
 #[derive(Deserialize)]
 pub struct ArticlePayload {
+    expected_version: Option<String>,
     title: String,
     #[serde(rename = "articleTopImage")]
     article_top_image: Option<String>,
@@ -189,6 +189,7 @@ pub struct ArticlePayload {
 
 #[derive(Deserialize)]
 pub struct DailyPayload {
+    expected_version: Option<String>,
     title: String,
     content: Option<String>,
     weather: Option<String>,
@@ -206,6 +207,7 @@ struct NormalizedDailyPayload {
 
 #[derive(Deserialize)]
 pub struct AlbumPayload {
+    expected_version: Option<String>,
     title: String,
     cover: Option<String>,
     #[serde(rename = "class")]
@@ -216,6 +218,7 @@ pub struct AlbumPayload {
 
 #[derive(Deserialize)]
 pub struct PagePayload {
+    expected_version: Option<String>,
     page_key: String,
     title: String,
     cover_image: Option<String>,
@@ -226,6 +229,7 @@ pub struct PagePayload {
 
 #[derive(Deserialize)]
 pub struct ProjectPayload {
+    expected_version: Option<String>,
     title: String,
     cover: Option<String>,
     category: Option<String>,
@@ -244,23 +248,19 @@ pub async fn admin_list_articles(
     headers: HeaderMap,
     Query(query): Query<PaginationQuery>,
 ) -> AppResult<Json<AdminArticleListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let page = query.page.unwrap_or(1).max(1);
     let size = query.size.unwrap_or(24).clamp(1, 100);
     let offset = (page - 1) * size;
 
-    let total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*)::bigint FROM article")
-        .fetch_one(&state.db_pool)
-        .await
-        .map_err(|error| AppError::internal(format!("Failed to count articles: {error}")))?
-        .max(0);
-
-    let total_pages = if total <= 0 {
-        0
-    } else {
-        (total + size - 1) / size
-    };
+    let total = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*)::bigint FROM article WHERE deleted_at IS NULL",
+    )
+    .fetch_one(&state.db_pool)
+    .await
+    .map_err(|error| AppError::internal(format!("Failed to count articles: {error}")))?
+    .max(0);
 
     let data = if total <= 0 {
         vec![]
@@ -268,7 +268,7 @@ pub async fn admin_list_articles(
         sqlx::query_as::<_, ArticleItem>(
             r#"
             SELECT
-                id::bigint AS id,
+                id::bigint AS id, xmin::text AS version,
                 title,
                 "articleTopImage" AS article_top_image,
                 ai_summary,
@@ -282,6 +282,7 @@ pub async fn admin_list_articles(
                 status::bigint AS status,
                 content
             FROM article
+            WHERE deleted_at IS NULL
             ORDER BY top DESC, "lastEditTime" DESC, id DESC
             OFFSET $1 LIMIT $2
             "#,
@@ -295,12 +296,7 @@ pub async fn admin_list_articles(
 
     Ok(Json(AdminArticleListResponse {
         data,
-        pagination: AdminPagination {
-            page,
-            size,
-            total,
-            total_pages,
-        },
+        pagination: Pagination::new(page, size, total),
     }))
 }
 
@@ -310,12 +306,12 @@ pub async fn admin_get_article(
     headers: HeaderMap,
     Path(article_id): Path<i64>,
 ) -> AppResult<Json<AdminArticleDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let item = sqlx::query_as::<_, ArticleItem>(
         r#"
         SELECT
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             "articleTopImage" AS article_top_image,
             ai_summary,
@@ -329,7 +325,7 @@ pub async fn admin_get_article(
             status::bigint AS status,
             content
         FROM article
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL
         LIMIT 1
         "#,
     )
@@ -348,7 +344,7 @@ pub async fn admin_create_article(
     headers: HeaderMap,
     Json(payload): Json<ArticlePayload>,
 ) -> AppResult<Json<AdminArticleDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let normalized = normalize_article_payload(payload)?;
 
     let item = sqlx::query_as::<_, ArticleItem>(
@@ -367,7 +363,7 @@ pub async fn admin_create_article(
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             "articleTopImage" AS article_top_image,
             ai_summary,
@@ -408,7 +404,8 @@ pub async fn admin_update_article(
     Path(article_id): Path<i64>,
     Json(payload): Json<ArticlePayload>,
 ) -> AppResult<Json<AdminArticleDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let expected_version = payload.expected_version.clone();
     let normalized = normalize_article_payload(payload)?;
 
     let item = sqlx::query_as::<_, ArticleItem>(
@@ -426,9 +423,9 @@ pub async fn admin_update_article(
             status = $10,
             content = $11,
             "lastEditTime" = CURRENT_TIMESTAMP
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL AND ($12::text IS NULL OR xmin::text = $12)
         RETURNING
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             "articleTopImage" AS article_top_image,
             ai_summary,
@@ -454,10 +451,11 @@ pub async fn admin_update_article(
     .bind(normalized.top)
     .bind(normalized.status)
     .bind(normalized.content)
+    .bind(expected_version.as_deref())
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to update article: {error}")))?
-    .ok_or_else(|| AppError::not_found("Article not found"))?;
+    .ok_or_else(|| update_conflict_or_not_found("Article", expected_version.as_deref()))?;
     invalidate_cache_key(&state, ARTICLES_CACHE_KEY).await;
     sync_api::record_content_change_best_effort(&state, "article", "update", vec![item.id]).await;
 
@@ -470,24 +468,13 @@ pub async fn admin_delete_article(
     headers: HeaderMap,
     Path(article_id): Path<i64>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
-
-    let result = sqlx::query("DELETE FROM article WHERE id = $1")
-        .bind(article_id)
-        .execute(&state.db_pool)
-        .await
-        .map_err(|error| AppError::internal(format!("Failed to delete article: {error}")))?;
-
-    if result.rows_affected() == 0 {
-        return Err(AppError::not_found("Article not found"));
-    }
-    invalidate_cache_key(&state, ARTICLES_CACHE_KEY).await;
-    sync_api::record_content_change_best_effort(&state, "article", "delete", vec![article_id])
-        .await;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    admin_content_lifecycle::soft_delete_content(&state, "article", article_id, &principal.account)
+        .await?;
 
     Ok(Json(AdminActionResponse {
         success: true,
-        message: "Article deleted".to_string(),
+        message: "Article moved to trash".to_string(),
     }))
 }
 
@@ -497,7 +484,7 @@ pub async fn admin_create_daily(
     headers: HeaderMap,
     Json(payload): Json<DailyPayload>,
 ) -> AppResult<Json<AdminDailyDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let normalized = normalize_daily_payload(&state, payload).await?;
 
     let inserted_id = sqlx::query_scalar::<_, i64>(
@@ -527,12 +514,12 @@ pub async fn admin_list_dailies(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminDailyListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let data = sqlx::query_as::<_, DailyItem>(
         r#"
         SELECT
-            d.id::bigint AS id,
+            d.id::bigint AS id, d.xmin::text AS version,
             d.title,
             d.content,
             d.create_time,
@@ -543,6 +530,7 @@ pub async fn admin_list_dailies(
             km.cover AS movie_cover
         FROM daily d
         LEFT JOIN kuma_movie km ON km.id = d.kuma_movie_id
+        WHERE d.deleted_at IS NULL
         ORDER BY d.create_time DESC, d.id DESC
         "#,
     )
@@ -560,14 +548,15 @@ pub async fn admin_update_daily(
     Path(daily_id): Path<i64>,
     Json(payload): Json<DailyPayload>,
 ) -> AppResult<Json<AdminDailyDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let expected_version = payload.expected_version.clone();
     let normalized = normalize_daily_payload(&state, payload).await?;
 
     let updated_id = sqlx::query_scalar::<_, i64>(
         r#"
         UPDATE daily
         SET title = $2, content = $3, weather = $4, daily_type = $5, kuma_movie_id = $6
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL AND ($7::text IS NULL OR xmin::text = $7)
         RETURNING id::bigint AS id
         "#,
     )
@@ -577,10 +566,11 @@ pub async fn admin_update_daily(
     .bind(normalized.weather)
     .bind(normalized.daily_type)
     .bind(normalized.kuma_movie_id)
+    .bind(expected_version.as_deref())
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to update daily: {error}")))?
-    .ok_or_else(|| AppError::not_found("Daily not found"))?;
+    .ok_or_else(|| update_conflict_or_not_found("Daily", expected_version.as_deref()))?;
     let item = fetch_daily_item_by_id(&state, updated_id).await?;
     invalidate_cache_key(&state, DAILIES_CACHE_KEY).await;
     sync_api::record_content_change_best_effort(&state, "daily", "update", vec![item.id]).await;
@@ -594,7 +584,7 @@ pub async fn admin_get_daily(
     headers: HeaderMap,
     Path(daily_id): Path<i64>,
 ) -> AppResult<Json<AdminDailyDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let item = fetch_daily_item_by_id(&state, daily_id).await?;
     Ok(Json(AdminDailyDetailResponse { data: item }))
 }
@@ -605,23 +595,13 @@ pub async fn admin_delete_daily(
     headers: HeaderMap,
     Path(daily_id): Path<i64>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
-
-    let result = sqlx::query("DELETE FROM daily WHERE id = $1")
-        .bind(daily_id)
-        .execute(&state.db_pool)
-        .await
-        .map_err(|error| AppError::internal(format!("Failed to delete daily: {error}")))?;
-
-    if result.rows_affected() == 0 {
-        return Err(AppError::not_found("Daily not found"));
-    }
-    invalidate_cache_key(&state, DAILIES_CACHE_KEY).await;
-    sync_api::record_content_change_best_effort(&state, "daily", "delete", vec![daily_id]).await;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    admin_content_lifecycle::soft_delete_content(&state, "daily", daily_id, &principal.account)
+        .await?;
 
     Ok(Json(AdminActionResponse {
         success: true,
-        message: "Daily deleted".to_string(),
+        message: "Daily moved to trash".to_string(),
     }))
 }
 
@@ -631,7 +611,7 @@ pub async fn admin_create_album(
     headers: HeaderMap,
     Json(payload): Json<AlbumPayload>,
 ) -> AppResult<Json<AdminAlbumDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let title = normalize_required_text(payload.title, "title")?;
     let class_name = normalize_required_text(payload.class_name, "class")?;
 
@@ -640,7 +620,7 @@ pub async fn admin_create_album(
         INSERT INTO album (title, cover, class, like_count, img_urls)
         VALUES ($1, $2, $3, $4, $5)
         RETURNING
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             cover,
             class AS class_name,
@@ -669,12 +649,12 @@ pub async fn admin_list_albums(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminAlbumListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let data = sqlx::query_as::<_, AlbumItem>(
         r#"
         SELECT
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             cover,
             class AS class_name,
@@ -683,6 +663,7 @@ pub async fn admin_list_albums(
             create_time,
             update_time
         FROM album
+        WHERE deleted_at IS NULL
         ORDER BY update_time DESC, id DESC
         "#,
     )
@@ -700,7 +681,8 @@ pub async fn admin_update_album(
     Path(album_id): Path<i64>,
     Json(payload): Json<AlbumPayload>,
 ) -> AppResult<Json<AdminAlbumDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let expected_version = payload.expected_version.clone();
     let title = normalize_required_text(payload.title, "title")?;
     let class_name = normalize_required_text(payload.class_name, "class")?;
 
@@ -708,9 +690,9 @@ pub async fn admin_update_album(
         r#"
         UPDATE album
         SET title = $2, cover = $3, class = $4, like_count = $5, img_urls = $6
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL AND ($7::text IS NULL OR xmin::text = $7)
         RETURNING
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             cover,
             class AS class_name,
@@ -726,10 +708,11 @@ pub async fn admin_update_album(
     .bind(class_name)
     .bind(payload.like_count.max(0))
     .bind(normalize_optional_text(payload.img_urls))
+    .bind(expected_version.as_deref())
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to update album: {error}")))?
-    .ok_or_else(|| AppError::not_found("Album not found"))?;
+    .ok_or_else(|| update_conflict_or_not_found("Album", expected_version.as_deref()))?;
     invalidate_cache_key(&state, ALBUMS_CACHE_KEY).await;
     sync_api::record_content_change_best_effort(&state, "album", "update", vec![item.id]).await;
 
@@ -742,7 +725,7 @@ pub async fn admin_get_album(
     headers: HeaderMap,
     Path(album_id): Path<i64>,
 ) -> AppResult<Json<AdminAlbumDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let item = fetch_album_item_by_id(&state, album_id).await?;
     Ok(Json(AdminAlbumDetailResponse { data: item }))
 }
@@ -753,23 +736,13 @@ pub async fn admin_delete_album(
     headers: HeaderMap,
     Path(album_id): Path<i64>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
-
-    let result = sqlx::query("DELETE FROM album WHERE id = $1")
-        .bind(album_id)
-        .execute(&state.db_pool)
-        .await
-        .map_err(|error| AppError::internal(format!("Failed to delete album: {error}")))?;
-
-    if result.rows_affected() == 0 {
-        return Err(AppError::not_found("Album not found"));
-    }
-    invalidate_cache_key(&state, ALBUMS_CACHE_KEY).await;
-    sync_api::record_content_change_best_effort(&state, "album", "delete", vec![album_id]).await;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    admin_content_lifecycle::soft_delete_content(&state, "album", album_id, &principal.account)
+        .await?;
 
     Ok(Json(AdminActionResponse {
         success: true,
-        message: "Album deleted".to_string(),
+        message: "Album moved to trash".to_string(),
     }))
 }
 
@@ -778,12 +751,12 @@ pub async fn admin_list_pages(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminPageListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let data = sqlx::query_as::<_, PageItem>(
         r#"
         SELECT
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             page_key,
             title,
             cover_image,
@@ -793,6 +766,7 @@ pub async fn admin_list_pages(
             create_time,
             update_time
         FROM singlepage
+        WHERE deleted_at IS NULL
         ORDER BY sort ASC, update_time DESC, id DESC
         "#,
     )
@@ -809,7 +783,7 @@ pub async fn admin_create_page(
     headers: HeaderMap,
     Json(payload): Json<PagePayload>,
 ) -> AppResult<Json<AdminPageDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let normalized = normalize_page_payload(payload)?;
 
     let item = sqlx::query_as::<_, PageItem>(
@@ -817,7 +791,7 @@ pub async fn admin_create_page(
         INSERT INTO singlepage (page_key, title, cover_image, content, sort, status)
         VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             page_key,
             title,
             cover_image,
@@ -849,12 +823,12 @@ pub async fn admin_get_page(
     headers: HeaderMap,
     Path(page_id): Path<i64>,
 ) -> AppResult<Json<AdminPageDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let item = sqlx::query_as::<_, PageItem>(
         r#"
         SELECT
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             page_key,
             title,
             cover_image,
@@ -864,7 +838,7 @@ pub async fn admin_get_page(
             create_time,
             update_time
         FROM singlepage
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL
         LIMIT 1
         "#,
     )
@@ -884,7 +858,8 @@ pub async fn admin_update_page(
     Path(page_id): Path<i64>,
     Json(payload): Json<PagePayload>,
 ) -> AppResult<Json<AdminPageDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let expected_version = payload.expected_version.clone();
     let normalized = normalize_page_payload(payload)?;
 
     let item = sqlx::query_as::<_, PageItem>(
@@ -898,9 +873,9 @@ pub async fn admin_update_page(
             sort = $6,
             status = $7,
             update_time = CURRENT_TIMESTAMP
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL AND ($8::text IS NULL OR xmin::text = $8)
         RETURNING
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             page_key,
             title,
             cover_image,
@@ -918,10 +893,11 @@ pub async fn admin_update_page(
     .bind(normalized.content)
     .bind(normalized.sort)
     .bind(normalized.status)
+    .bind(expected_version.as_deref())
     .fetch_optional(&state.db_pool)
     .await
     .map_err(map_unique_violation("Page key already exists"))?
-    .ok_or_else(|| AppError::not_found("Standalone page not found"))?;
+    .ok_or_else(|| update_conflict_or_not_found("Standalone page", expected_version.as_deref()))?;
     invalidate_cache_key(&state, PAGES_CACHE_KEY).await;
     sync_api::record_content_change_best_effort(&state, "page", "update", vec![item.id]).await;
 
@@ -934,23 +910,13 @@ pub async fn admin_delete_page(
     headers: HeaderMap,
     Path(page_id): Path<i64>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
-
-    let result = sqlx::query("DELETE FROM singlepage WHERE id = $1")
-        .bind(page_id)
-        .execute(&state.db_pool)
-        .await
-        .map_err(|error| AppError::internal(format!("Failed to delete page: {error}")))?;
-
-    if result.rows_affected() == 0 {
-        return Err(AppError::not_found("Standalone page not found"));
-    }
-    invalidate_cache_key(&state, PAGES_CACHE_KEY).await;
-    sync_api::record_content_change_best_effort(&state, "page", "delete", vec![page_id]).await;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    admin_content_lifecycle::soft_delete_content(&state, "page", page_id, &principal.account)
+        .await?;
 
     Ok(Json(AdminActionResponse {
         success: true,
-        message: "Standalone page deleted".to_string(),
+        message: "Standalone page moved to trash".to_string(),
     }))
 }
 
@@ -959,12 +925,12 @@ pub async fn admin_list_projects(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminProjectListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let data = sqlx::query_as::<_, ProjectItem>(
         r#"
         SELECT
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             cover,
             category,
@@ -978,6 +944,7 @@ pub async fn admin_list_projects(
             create_time,
             update_time
         FROM project
+        WHERE deleted_at IS NULL
         ORDER BY sort ASC, update_time DESC, id DESC
         "#,
     )
@@ -994,7 +961,7 @@ pub async fn admin_create_project(
     headers: HeaderMap,
     Json(payload): Json<ProjectPayload>,
 ) -> AppResult<Json<AdminProjectDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let normalized = normalize_project_payload(payload)?;
 
     let item = sqlx::query_as::<_, ProjectItem>(
@@ -1013,7 +980,7 @@ pub async fn admin_create_project(
         )
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
         RETURNING
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             cover,
             category,
@@ -1053,7 +1020,7 @@ pub async fn admin_get_project(
     headers: HeaderMap,
     Path(project_id): Path<i64>,
 ) -> AppResult<Json<AdminProjectDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let item = fetch_project_item_by_id(&state, project_id).await?;
     Ok(Json(AdminProjectDetailResponse { data: item }))
 }
@@ -1065,7 +1032,8 @@ pub async fn admin_update_project(
     Path(project_id): Path<i64>,
     Json(payload): Json<ProjectPayload>,
 ) -> AppResult<Json<AdminProjectDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let expected_version = payload.expected_version.clone();
     let normalized = normalize_project_payload(payload)?;
 
     let item = sqlx::query_as::<_, ProjectItem>(
@@ -1083,9 +1051,9 @@ pub async fn admin_update_project(
             sort = $10,
             status = $11,
             update_time = CURRENT_TIMESTAMP
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL AND ($12::text IS NULL OR xmin::text = $12)
         RETURNING
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             cover,
             category,
@@ -1111,10 +1079,11 @@ pub async fn admin_update_project(
     .bind(normalized.github_url)
     .bind(normalized.sort)
     .bind(normalized.status)
+    .bind(expected_version.as_deref())
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to update project: {error}")))?
-    .ok_or_else(|| AppError::not_found("Project not found"))?;
+    .ok_or_else(|| update_conflict_or_not_found("Project", expected_version.as_deref()))?;
     invalidate_cache_key(&state, PROJECTS_CACHE_KEY).await;
     sync_api::record_content_change_best_effort(&state, "project", "update", vec![item.id]).await;
 
@@ -1127,44 +1096,14 @@ pub async fn admin_delete_project(
     headers: HeaderMap,
     Path(project_id): Path<i64>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
-
-    let result = sqlx::query("DELETE FROM project WHERE id = $1")
-        .bind(project_id)
-        .execute(&state.db_pool)
-        .await
-        .map_err(|error| AppError::internal(format!("Failed to delete project: {error}")))?;
-
-    if result.rows_affected() == 0 {
-        return Err(AppError::not_found("Project not found"));
-    }
-    invalidate_cache_key(&state, PROJECTS_CACHE_KEY).await;
-    sync_api::record_content_change_best_effort(&state, "project", "delete", vec![project_id])
-        .await;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    admin_content_lifecycle::soft_delete_content(&state, "project", project_id, &principal.account)
+        .await?;
 
     Ok(Json(AdminActionResponse {
         success: true,
-        message: "Project deleted".to_string(),
+        message: "Project moved to trash".to_string(),
     }))
-}
-
-fn normalize_required_text(value: String, field_name: &str) -> AppResult<String> {
-    let normalized = value.trim().to_string();
-    if normalized.is_empty() {
-        return Err(AppError::Unprocessable(format!("{field_name} is required")));
-    }
-    Ok(normalized)
-}
-
-fn normalize_optional_text(value: Option<String>) -> Option<String> {
-    value.and_then(|raw| {
-        let normalized = raw.trim().to_string();
-        if normalized.is_empty() {
-            None
-        } else {
-            Some(normalized)
-        }
-    })
 }
 
 fn normalize_status(status: i64) -> i64 {
@@ -1177,18 +1116,17 @@ fn parse_class_values_from_setting(raw: &str) -> Vec<String> {
         return Vec::new();
     }
 
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
-        if let Some(class_map) = parsed
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(class_map) = parsed
             .as_object()
             .and_then(|root| root.get("class"))
             .and_then(|class_value| class_value.as_object())
-        {
-            return class_map
-                .keys()
-                .map(|key| key.trim().to_string())
-                .filter(|key| !key.is_empty())
-                .collect();
-        }
+    {
+        return class_map
+            .keys()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+            .collect();
     }
 
     text.split(',')
@@ -1222,15 +1160,14 @@ async fn load_daily_type_allow_list(state: &AppState) -> AppResult<HashSet<Strin
 fn normalize_daily_type(raw: Option<String>, allow_set: &HashSet<String>) -> AppResult<String> {
     let original = raw.unwrap_or_default().trim().to_string();
     let lowered = original.to_lowercase();
-    let normalized = if original.is_empty() {
-        "note".to_string()
-    } else if lowered == "note" || lowered == "daily" || original == "日常" {
-        "note".to_string()
-    } else if lowered == "review" || lowered == "movie_review" || original == "影评" {
-        "review".to_string()
-    } else {
-        original
-    };
+    let normalized =
+        if original.is_empty() || lowered == "note" || lowered == "daily" || original == "日常" {
+            "note".to_string()
+        } else if lowered == "review" || lowered == "movie_review" || original == "影评" {
+            "review".to_string()
+        } else {
+            original
+        };
 
     if allow_set.contains(&normalized) {
         return Ok(normalized);
@@ -1251,9 +1188,7 @@ async fn normalize_daily_payload(
     let title = normalize_required_text(payload.title, "title")?;
     let allow_set = load_daily_type_allow_list(state).await?;
     let daily_type = normalize_daily_type(payload.daily_type, &allow_set)?;
-    let requested_movie_id = payload
-        .kuma_movie_id
-        .and_then(|id| if id > 0 { Some(id) } else { None });
+    let requested_movie_id = payload.kuma_movie_id.filter(|&id| id > 0);
     let kuma_movie_id = if daily_type == "review" {
         let movie_id = requested_movie_id
             .ok_or_else(|| AppError::Unprocessable("影评类型必须选择一条 Kuma 电影".to_string()))?;
@@ -1283,6 +1218,7 @@ async fn normalize_daily_payload(
 
 fn normalize_article_payload(payload: ArticlePayload) -> AppResult<ArticlePayload> {
     Ok(ArticlePayload {
+        expected_version: payload.expected_version,
         title: normalize_required_text(payload.title, "title")?,
         article_top_image: normalize_optional_text(payload.article_top_image),
         ai_summary: normalize_optional_text(payload.ai_summary),
@@ -1303,6 +1239,7 @@ fn normalize_page_payload(payload: PagePayload) -> AppResult<PagePayload> {
     }
 
     Ok(PagePayload {
+        expected_version: payload.expected_version,
         page_key,
         title: normalize_required_text(payload.title, "title")?,
         cover_image: normalize_optional_text(payload.cover_image),
@@ -1314,6 +1251,7 @@ fn normalize_page_payload(payload: PagePayload) -> AppResult<PagePayload> {
 
 fn normalize_project_payload(payload: ProjectPayload) -> AppResult<ProjectPayload> {
     Ok(ProjectPayload {
+        expected_version: payload.expected_version,
         title: normalize_required_text(payload.title, "title")?,
         cover: normalize_optional_text(payload.cover),
         category: normalize_optional_text(payload.category),
@@ -1325,6 +1263,16 @@ fn normalize_project_payload(payload: ProjectPayload) -> AppResult<ProjectPayloa
         sort: payload.sort,
         status: normalize_status(payload.status),
     })
+}
+
+fn update_conflict_or_not_found(resource: &str, expected_version: Option<&str>) -> AppError {
+    if expected_version.is_some() {
+        AppError::Conflict(format!(
+            "{resource} was modified by another request; reload before saving"
+        ))
+    } else {
+        AppError::not_found(format!("{resource} not found"))
+    }
 }
 
 fn map_unique_violation(message: &'static str) -> impl Fn(sqlx::Error) -> AppError {
@@ -1352,7 +1300,7 @@ async fn fetch_daily_item_by_id(state: &AppState, daily_id: i64) -> AppResult<Da
     sqlx::query_as::<_, DailyItem>(
         r#"
         SELECT
-            d.id::bigint AS id,
+            d.id::bigint AS id, d.xmin::text AS version,
             d.title,
             d.content,
             d.create_time,
@@ -1363,7 +1311,7 @@ async fn fetch_daily_item_by_id(state: &AppState, daily_id: i64) -> AppResult<Da
             km.cover AS movie_cover
         FROM daily d
         LEFT JOIN kuma_movie km ON km.id = d.kuma_movie_id
-        WHERE d.id = $1
+        WHERE d.id = $1 AND d.deleted_at IS NULL
         LIMIT 1
         "#,
     )
@@ -1378,7 +1326,7 @@ async fn fetch_album_item_by_id(state: &AppState, album_id: i64) -> AppResult<Al
     sqlx::query_as::<_, AlbumItem>(
         r#"
         SELECT
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             cover,
             class AS class_name,
@@ -1387,7 +1335,7 @@ async fn fetch_album_item_by_id(state: &AppState, album_id: i64) -> AppResult<Al
             create_time,
             update_time
         FROM album
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL
         LIMIT 1
         "#,
     )
@@ -1402,7 +1350,7 @@ async fn fetch_project_item_by_id(state: &AppState, project_id: i64) -> AppResul
     sqlx::query_as::<_, ProjectItem>(
         r#"
         SELECT
-            id::bigint AS id,
+            id::bigint AS id, xmin::text AS version,
             title,
             cover,
             category,
@@ -1416,7 +1364,7 @@ async fn fetch_project_item_by_id(state: &AppState, project_id: i64) -> AppResul
             create_time,
             update_time
         FROM project
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL
         LIMIT 1
         "#,
     )

@@ -13,6 +13,7 @@ use url::Url;
 use crate::{
     error::{AppError, AppResult},
     state::AppState,
+    text::{normalize_optional_text, normalize_required_text, truncate_text},
 };
 
 use super::{admin_auth, sync_api};
@@ -36,6 +37,7 @@ pub struct AdminActionResponse {
 #[derive(sqlx::FromRow, Serialize)]
 struct FriendItem {
     id: i64,
+    version: String,
     title: String,
     description: Option<String>,
     category: String,
@@ -48,6 +50,7 @@ struct FriendItem {
 #[derive(sqlx::FromRow, Serialize)]
 struct FriendApplyItem {
     id: i64,
+    version: String,
     site_title: String,
     site_url: String,
     site_description: Option<String>,
@@ -118,6 +121,7 @@ pub struct AdminFriendCreatePayload {
 
 #[derive(Deserialize)]
 pub struct AdminFriendUpdatePayload {
+    expected_version: Option<String>,
     title: Option<String>,
     description: Option<String>,
     category: Option<String>,
@@ -128,6 +132,7 @@ pub struct AdminFriendUpdatePayload {
 
 #[derive(Deserialize)]
 pub struct AdminFriendApplyStatusPayload {
+    expected_version: Option<String>,
     status: String,
     create_friend: Option<bool>,
     friend_category: Option<String>,
@@ -147,7 +152,7 @@ pub async fn admin_list_friends(
     headers: HeaderMap,
     Query(query): Query<AdminFriendListQuery>,
 ) -> AppResult<Json<AdminFriendListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let keyword = query.keyword.unwrap_or_default().trim().to_string();
     let like_pattern = format!("%{keyword}%");
@@ -155,7 +160,7 @@ pub async fn admin_list_friends(
     let data = if keyword.is_empty() {
         sqlx::query_as::<_, FriendItem>(
             r#"
-            SELECT id::bigint AS id, title, description, category, favicon, url, status, create_time
+            SELECT id::bigint AS id, xmin::text AS version, title, description, category, favicon, url, status, create_time
             FROM friends
             ORDER BY
                 CASE
@@ -174,7 +179,7 @@ pub async fn admin_list_friends(
     } else {
         sqlx::query_as::<_, FriendItem>(
             r#"
-            SELECT id::bigint AS id, title, description, category, favicon, url, status, create_time
+            SELECT id::bigint AS id, xmin::text AS version, title, description, category, favicon, url, status, create_time
             FROM friends
             WHERE
                 title LIKE $1
@@ -208,7 +213,7 @@ pub async fn admin_get_friend_exchange_info(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<FriendExchangeInfoResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let data = load_friend_exchange_info(&state).await?;
     Ok(Json(FriendExchangeInfoResponse { data }))
 }
@@ -219,7 +224,7 @@ pub async fn admin_update_friend_exchange_info(
     headers: HeaderMap,
     Json(payload): Json<FriendExchangeInfoUpdatePayload>,
 ) -> AppResult<Json<FriendExchangeInfoResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let site_title = normalize_optional_text(Some(payload.site_title));
     let site_url = match normalize_optional_text(Some(payload.site_url)) {
@@ -290,7 +295,7 @@ pub async fn admin_create_friend(
     headers: HeaderMap,
     Json(payload): Json<AdminFriendCreatePayload>,
 ) -> AppResult<Json<AdminFriendDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let title = normalize_required_text(payload.title, "title")?;
     let category = normalize_required_text(payload.category, "category")?;
@@ -329,7 +334,7 @@ pub async fn admin_create_friend(
                 url = $6,
                 status = $7
             WHERE id = $1
-            RETURNING id::bigint AS id, title, description, category, favicon, url, status, create_time
+            RETURNING id::bigint AS id, xmin::text AS version, title, description, category, favicon, url, status, create_time
             "#,
         )
         .bind(friend_id)
@@ -348,7 +353,7 @@ pub async fn admin_create_friend(
             r#"
             INSERT INTO friends (title, description, category, favicon, url, status)
             VALUES ($1,$2,$3,$4,$5,$6)
-            RETURNING id::bigint AS id, title, description, category, favicon, url, status, create_time
+            RETURNING id::bigint AS id, xmin::text AS version, title, description, category, favicon, url, status, create_time
             "#,
         )
         .bind(title)
@@ -376,10 +381,11 @@ pub async fn admin_update_friend(
     Path(friend_id): Path<i64>,
     Json(payload): Json<AdminFriendUpdatePayload>,
 ) -> AppResult<Json<AdminFriendDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let expected_version = payload.expected_version.clone();
 
     let current = sqlx::query_as::<_, FriendItem>(
-        "SELECT id::bigint AS id, title, description, category, favicon, url, status, create_time FROM friends WHERE id = $1 LIMIT 1",
+        "SELECT id::bigint AS id, xmin::text AS version, title, description, category, favicon, url, status, create_time FROM friends WHERE id = $1 LIMIT 1",
     )
     .bind(friend_id)
     .fetch_optional(&state.db_pool)
@@ -445,8 +451,8 @@ pub async fn admin_update_friend(
             favicon = $5,
             url = $6,
             status = $7
-        WHERE id = $1
-        RETURNING id::bigint AS id, title, description, category, favicon, url, status, create_time
+        WHERE id = $1 AND ($8::text IS NULL OR xmin::text = $8)
+        RETURNING id::bigint AS id, xmin::text AS version, title, description, category, favicon, url, status, create_time
         "#,
     )
     .bind(friend_id)
@@ -456,9 +462,17 @@ pub async fn admin_update_friend(
     .bind(next_favicon)
     .bind(next_url)
     .bind(next_status)
-    .fetch_one(&state.db_pool)
+    .bind(expected_version.as_deref())
+    .fetch_optional(&state.db_pool)
     .await
-    .map_err(map_unique_violation("Friend URL already exists"))?;
+    .map_err(map_unique_violation("Friend URL already exists"))?
+    .ok_or_else(|| {
+        if expected_version.is_some() {
+            AppError::Conflict("Friend was modified by another request".to_string())
+        } else {
+            AppError::not_found("Friend not found")
+        }
+    })?;
     invalidate_friends_cache(&state).await;
     sync_api::record_content_change_best_effort(&state, "friend", "update", vec![data.id]).await;
 
@@ -471,7 +485,7 @@ pub async fn admin_delete_friend(
     headers: HeaderMap,
     Path(friend_id): Path<i64>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let result = sqlx::query("DELETE FROM friends WHERE id = $1")
         .bind(friend_id)
@@ -497,7 +511,7 @@ pub async fn admin_list_friend_applies(
     headers: HeaderMap,
     Query(query): Query<AdminFriendApplyListQuery>,
 ) -> AppResult<Json<AdminFriendApplyListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let normalized_status = query
         .status_filter
@@ -516,6 +530,7 @@ pub async fn admin_list_friend_applies(
             r#"
             SELECT
                 id::bigint AS id,
+                xmin::text AS version,
                 site_title,
                 site_url,
                 site_description,
@@ -547,6 +562,7 @@ pub async fn admin_list_friend_applies(
             r#"
             SELECT
                 id::bigint AS id,
+                xmin::text AS version,
                 site_title,
                 site_url,
                 site_description,
@@ -587,6 +603,7 @@ pub async fn admin_list_friend_applies(
             r#"
             SELECT
                 id::bigint AS id,
+                xmin::text AS version,
                 site_title,
                 site_url,
                 site_description,
@@ -620,6 +637,7 @@ pub async fn admin_list_friend_applies(
             r#"
             SELECT
                 id::bigint AS id,
+                xmin::text AS version,
                 site_title,
                 site_url,
                 site_description,
@@ -671,15 +689,22 @@ pub async fn admin_update_friend_apply_status(
     Path(apply_id): Path<i64>,
     Json(payload): Json<AdminFriendApplyStatusPayload>,
 ) -> AppResult<Json<AdminFriendApplyDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let status = normalize_friend_apply_status(payload.status)?;
     let create_friend = payload.create_friend.unwrap_or(false);
+    let expected_version = payload.expected_version.clone();
+    let mut tx = state.db_pool.begin().await.map_err(|error| {
+        AppError::internal(format!(
+            "Failed to begin friend application transaction: {error}"
+        ))
+    })?;
 
     let current = sqlx::query_as::<_, FriendApplyItem>(
         r#"
         SELECT
             id::bigint AS id,
+            xmin::text AS version,
             site_title,
             site_url,
             site_description,
@@ -692,11 +717,11 @@ pub async fn admin_update_friend_apply_status(
             update_time
         FROM friend_apply
         WHERE id = $1
-        LIMIT 1
+        FOR UPDATE
         "#,
     )
     .bind(apply_id)
-    .fetch_optional(&state.db_pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|error| AppError::internal(format!("Failed to load friend apply: {error}")))?
     .ok_or_else(|| AppError::not_found("Friend application not found"))?;
@@ -708,7 +733,7 @@ pub async fn admin_update_friend_apply_status(
                 "SELECT id::bigint FROM friends WHERE url = $1 LIMIT 1",
             )
             .bind(&normalized_url)
-            .fetch_optional(&state.db_pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|error| {
                 AppError::internal(format!("Failed to inspect friend URL: {error}"))
@@ -733,7 +758,7 @@ pub async fn admin_update_friend_apply_status(
                 .bind(truncate_text(category, 100))
                 .bind(favicon.map(|value| truncate_text(value, 500)))
                 .bind(truncate_text(normalized_url, 500))
-                .execute(&state.db_pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(map_unique_violation("Friend URL already exists"))?;
             }
@@ -744,9 +769,10 @@ pub async fn admin_update_friend_apply_status(
         r#"
         UPDATE friend_apply
         SET status = $2::friend_apply_status, update_time = CURRENT_TIMESTAMP
-        WHERE id = $1
+        WHERE id = $1 AND ($3::text IS NULL OR xmin::text = $3)
         RETURNING
             id::bigint AS id,
+            xmin::text AS version,
             site_title,
             site_url,
             site_description,
@@ -761,35 +787,27 @@ pub async fn admin_update_friend_apply_status(
     )
     .bind(apply_id)
     .bind(status)
-    .fetch_one(&state.db_pool)
+    .bind(expected_version.as_deref())
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|error| {
-        AppError::internal(format!("Failed to update friend apply status: {error}"))
+    .map_err(|error| AppError::internal(format!("Failed to update friend apply status: {error}")))?
+    .ok_or_else(|| {
+        if expected_version.is_some() {
+            AppError::Conflict("Friend application was modified by another request".to_string())
+        } else {
+            AppError::not_found("Friend application not found")
+        }
+    })?;
+    tx.commit().await.map_err(|error| {
+        AppError::internal(format!(
+            "Failed to commit friend application update: {error}"
+        ))
     })?;
     invalidate_friends_cache(&state).await;
     sync_api::record_content_change_best_effort(&state, "friend", "update", Vec::<i64>::new())
         .await;
 
     Ok(Json(AdminFriendApplyDetailResponse { data }))
-}
-
-fn normalize_required_text(value: String, field_name: &str) -> AppResult<String> {
-    let normalized = value.trim().to_string();
-    if normalized.is_empty() {
-        return Err(AppError::Unprocessable(format!("{field_name} is required")));
-    }
-    Ok(normalized)
-}
-
-fn normalize_optional_text(value: Option<String>) -> Option<String> {
-    value.and_then(|raw| {
-        let normalized = raw.trim().to_string();
-        if normalized.is_empty() {
-            None
-        } else {
-            Some(normalized)
-        }
-    })
 }
 
 fn normalize_friend_status(value: String) -> AppResult<String> {
@@ -855,17 +873,6 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
         error,
         sqlx::Error::Database(db_error) if db_error.code().as_deref() == Some("23505")
     )
-}
-
-fn truncate_text(value: String, max_len: usize) -> String {
-    let mut buffer = String::new();
-    for ch in value.chars() {
-        if buffer.chars().count() >= max_len {
-            break;
-        }
-        buffer.push(ch);
-    }
-    buffer
 }
 
 async fn invalidate_friends_cache(state: &AppState) {

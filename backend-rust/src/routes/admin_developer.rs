@@ -5,10 +5,11 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::{HeaderMap, Method},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::{process::Command, time::timeout};
 use tracing::info;
@@ -22,13 +23,34 @@ use crate::{
 use super::admin_auth;
 
 const MAX_OUTPUT_BYTES: usize = 120_000;
+const MAX_COMMAND_CHARS: usize = 4_096;
+const MAX_CLI_ARGUMENTS: usize = 64;
 const COMMAND_TIMEOUT_SECONDS: u64 = 15;
 const POSTGRES_QUERY_MAX_ROWS: usize = 200;
+const CONFIRMATION_TTL_SECONDS: u64 = 60;
 
 #[derive(Deserialize)]
 pub struct AdminDeveloperCliExecuteRequest {
     engine: String,
     command: String,
+    confirmation_token: String,
+}
+
+#[derive(Deserialize)]
+pub struct AdminDeveloperCliConfirmRequest {
+    engine: String,
+    command: String,
+}
+
+#[derive(Serialize)]
+pub struct AdminDeveloperCliConfirmResponse {
+    data: AdminDeveloperCliConfirmData,
+}
+
+#[derive(Serialize)]
+struct AdminDeveloperCliConfirmData {
+    confirmation_token: String,
+    expires_in: u64,
 }
 
 #[derive(Serialize)]
@@ -68,19 +90,32 @@ pub async fn admin_execute_developer_cli(
     State(state): State<AppState>,
     method: Method,
     headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<std::net::SocketAddr>,
     Json(payload): Json<AdminDeveloperCliExecuteRequest>,
 ) -> AppResult<Json<AdminDeveloperCliExecuteResponse>> {
-    let principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     if !state.settings.admin_developer_cli_enabled {
         return Err(AppError::Forbidden(
             "Developer CLI is disabled by server configuration".to_string(),
         ));
     }
+    require_developer_cli_permission(&state, &principal.account)?;
 
     let engine = payload.engine.trim().to_lowercase();
     let command = payload.command.trim().to_string();
-    if command.is_empty() {
-        return Err(AppError::BadRequest("command is required".to_string()));
+    validate_developer_command(&engine, &command)?;
+    let source_ip = request_source_ip(&state, &headers, remote_addr);
+    let binding = confirmation_binding(&principal.account, &source_ip, &engine, &command);
+    let token_hash = hex::encode(Sha256::digest(payload.confirmation_token.trim().as_bytes()));
+    if payload.confirmation_token.trim().is_empty()
+        || !state
+            .security_store
+            .consume_one_time_confirmation(&token_hash, &binding)
+            .await?
+    {
+        return Err(AppError::Forbidden(
+            "A valid one-time confirmation token is required".to_string(),
+        ));
     }
 
     let started_at = Instant::now();
@@ -102,6 +137,7 @@ pub async fn admin_execute_developer_cli(
         command_len = command.len(),
         exit_code = result.exit_code,
         duration_ms,
+        source_ip = %source_ip,
         "developer CLI command completed"
     );
 
@@ -117,13 +153,133 @@ pub async fn admin_execute_developer_cli(
     }))
 }
 
+pub async fn admin_confirm_developer_cli(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    ConnectInfo(remote_addr): ConnectInfo<std::net::SocketAddr>,
+    Json(payload): Json<AdminDeveloperCliConfirmRequest>,
+) -> AppResult<Json<AdminDeveloperCliConfirmResponse>> {
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    if !state.settings.admin_developer_cli_enabled {
+        return Err(AppError::Forbidden(
+            "Developer CLI is disabled by server configuration".to_string(),
+        ));
+    }
+    require_developer_cli_permission(&state, &principal.account)?;
+    let engine = payload.engine.trim().to_lowercase();
+    let command = payload.command.trim().to_string();
+    validate_developer_command(&engine, &command)?;
+    let source_ip = request_source_ip(&state, &headers, remote_addr);
+    let binding = confirmation_binding(&principal.account, &source_ip, &engine, &command);
+    let confirmation_token = random_confirmation_token();
+    let token_hash = hex::encode(Sha256::digest(confirmation_token.as_bytes()));
+    state
+        .security_store
+        .issue_one_time_confirmation(&token_hash, &binding, CONFIRMATION_TTL_SECONDS)
+        .await?;
+    info!(
+        target: "security_audit",
+        account = %principal.account,
+        action = "developer_cli_confirmation",
+        engine = %engine,
+        command_len = command.len(),
+        source_ip = %source_ip,
+        "developer CLI confirmation issued"
+    );
+    Ok(Json(AdminDeveloperCliConfirmResponse {
+        data: AdminDeveloperCliConfirmData {
+            confirmation_token,
+            expires_in: CONFIRMATION_TTL_SECONDS,
+        },
+    }))
+}
+
+fn require_developer_cli_permission(state: &AppState, account: &str) -> AppResult<()> {
+    let normalized = account.trim().to_lowercase();
+    let allowed = state
+        .settings
+        .admin_developer_cli_allowed_accounts
+        .iter()
+        .any(|value| value == &normalized || (value == "*" && state.settings.is_dev_env()));
+    if !allowed {
+        return Err(AppError::Forbidden(
+            "Developer CLI permission is not granted for this account".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_developer_command(engine: &str, command: &str) -> AppResult<()> {
+    if command.is_empty() {
+        return Err(AppError::BadRequest("command is required".to_string()));
+    }
+    if command.chars().count() > MAX_COMMAND_CHARS {
+        return Err(AppError::BadRequest(
+            "command exceeds the maximum length".to_string(),
+        ));
+    }
+    match engine {
+        "docker" => normalize_docker_args(parse_cli_args(command)?).map(|_| ()),
+        "postgres" | "postgresql" => {
+            if command.trim().to_lowercase().starts_with("query ") {
+                normalize_read_only_sql(command.trim()[6..].trim()).map(|_| ())
+            } else if matches!(
+                command.trim().to_lowercase().as_str(),
+                "status" | "databases" | "tables"
+            ) {
+                Ok(())
+            } else {
+                Err(AppError::Unprocessable(
+                    "Unsupported PostgreSQL command".to_string(),
+                ))
+            }
+        }
+        _ => Err(AppError::Unprocessable(
+            "engine must be docker or postgresql".to_string(),
+        )),
+    }
+}
+
+fn request_source_ip(
+    state: &AppState,
+    headers: &HeaderMap,
+    remote_addr: std::net::SocketAddr,
+) -> String {
+    if state.settings.trust_proxy_headers
+        && let Some(first) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    {
+        return first.chars().take(128).collect();
+    }
+    remote_addr.ip().to_string()
+}
+
+fn confirmation_binding(account: &str, source_ip: &str, engine: &str, command: &str) -> String {
+    hex::encode(Sha256::digest(
+        format!("{account}\n{source_ip}\n{engine}\n{command}").as_bytes(),
+    ))
+}
+
+fn random_confirmation_token() -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use rand::RngCore;
+    let mut bytes = [0_u8; 24];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
 pub async fn admin_list_developer_logs(
     State(state): State<AppState>,
     method: Method,
     headers: HeaderMap,
     Query(query): Query<AdminDeveloperLogListQuery>,
 ) -> AppResult<Json<AdminDeveloperLogListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let limit = query.limit.unwrap_or(300).clamp(1, 2_000);
     let keyword = query.keyword.as_deref();
     let (total, data) = log_buffer::list_recent_logs(limit, keyword);
@@ -238,15 +394,57 @@ async fn execute_postgresql_cli(
     if lower.starts_with("query ") {
         let raw_sql = trimmed[6..].trim();
         let sql = normalize_read_only_sql(raw_sql)?;
+        let mut tx = state.db_pool.begin().await.map_err(|error| {
+            AppError::internal(format!(
+                "Failed to begin read-only query transaction: {error}"
+            ))
+        })?;
+        let can_write = sqlx::query_scalar::<_, bool>(
+            "SELECT has_schema_privilege(current_user, 'public', 'CREATE') \
+             OR EXISTS (SELECT 1 FROM information_schema.tables t WHERE t.table_schema = 'public' \
+             AND (has_table_privilege(current_user, quote_ident(t.table_schema) || '.' || quote_ident(t.table_name), 'INSERT') \
+               OR has_table_privilege(current_user, quote_ident(t.table_schema) || '.' || quote_ident(t.table_name), 'UPDATE') \
+               OR has_table_privilege(current_user, quote_ident(t.table_schema) || '.' || quote_ident(t.table_name), 'DELETE')))"
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| AppError::internal(format!("Failed to inspect PostgreSQL privileges: {error}")))?;
+        if can_write && !state.settings.is_dev_env() {
+            return Err(AppError::Forbidden(
+                "Developer SQL requires a dedicated read-only database role outside development"
+                    .to_string(),
+            ));
+        }
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("Failed to enforce read-only transaction: {error}"))
+            })?;
+        sqlx::query("SET LOCAL statement_timeout = '5s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("Failed to set statement timeout: {error}"))
+            })?;
+        sqlx::query("SET LOCAL lock_timeout = '1s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| AppError::internal(format!("Failed to set lock timeout: {error}")))?;
         let wrapped_sql = format!(
             "SELECT row_to_json(result_row)::text AS row_json FROM ({sql}) AS result_row LIMIT {POSTGRES_QUERY_MAX_ROWS}"
         );
         let rows = sqlx::query(&wrapped_sql)
-            .fetch_all(&state.db_pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|error| {
                 AppError::internal(format!("Failed to execute PostgreSQL query: {error}"))
             })?;
+        tx.rollback().await.map_err(|error| {
+            AppError::internal(format!(
+                "Failed to close read-only query transaction: {error}"
+            ))
+        })?;
 
         let output = if rows.is_empty() {
             "(0 rows)".to_string()
@@ -330,6 +528,17 @@ fn normalize_read_only_sql(raw_sql: &str) -> AppResult<String> {
 }
 
 fn parse_cli_args(input: &str) -> AppResult<Vec<String>> {
+    if input.chars().count() > MAX_COMMAND_CHARS {
+        return Err(AppError::BadRequest(
+            "command exceeds the maximum length".to_string(),
+        ));
+    }
+    if input.contains(['\n', '\r', '\0']) {
+        return Err(AppError::BadRequest(
+            "Invalid command syntax: control characters are not allowed".to_string(),
+        ));
+    }
+
     let mut args = Vec::<String>::new();
     let mut current = String::new();
     let mut in_single_quote = false;
@@ -439,6 +648,11 @@ fn normalize_docker_compose_args(args: Vec<String>) -> AppResult<Vec<String>> {
 }
 
 fn validate_cli_tokens(tokens: &[String]) -> AppResult<()> {
+    if tokens.len() > MAX_CLI_ARGUMENTS {
+        return Err(AppError::BadRequest(
+            "Invalid command syntax: too many arguments".to_string(),
+        ));
+    }
     if tokens.iter().any(|token| token.is_empty()) {
         return Err(AppError::BadRequest(
             "Invalid command syntax: empty argument".to_string(),
@@ -455,6 +669,14 @@ fn validate_cli_tokens(tokens: &[String]) -> AppResult<()> {
     {
         return Err(AppError::BadRequest(
             "Invalid command syntax: control characters are not allowed".to_string(),
+        ));
+    }
+    if tokens
+        .iter()
+        .any(|token| token.contains([';', '|', '&', '`', '$', '<', '>']))
+    {
+        return Err(AppError::BadRequest(
+            "Invalid command syntax: shell metacharacters are not allowed".to_string(),
         ));
     }
 
@@ -581,7 +803,12 @@ fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_docker_args, normalize_read_only_sql, parse_cli_args};
+    use std::time::Duration;
+
+    use super::{
+        MAX_CLI_ARGUMENTS, normalize_docker_args, normalize_read_only_sql, parse_cli_args,
+        run_os_command,
+    };
 
     #[test]
     fn docker_commands_are_limited_to_read_only_operations() {
@@ -599,5 +826,37 @@ mod tests {
             normalize_read_only_sql("WITH x AS (DELETE FROM settings RETURNING *) SELECT * FROM x")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cli_parser_handles_quotes_and_rejects_unclosed_or_control_input() {
+        assert_eq!(
+            parse_cli_args("logs 'api service' --tail=20").unwrap(),
+            vec!["logs", "api service", "--tail=20"]
+        );
+        assert!(parse_cli_args("logs 'api service").is_err());
+        assert!(parse_cli_args("logs api\nservice").is_err());
+        assert!(parse_cli_args(&"x".repeat(4_097)).is_err());
+    }
+
+    #[test]
+    fn docker_cli_rejects_long_many_or_shell_like_arguments() {
+        assert!(normalize_docker_args(vec!["logs".to_string(), "x".repeat(257)]).is_err());
+        let many = std::iter::once("ps".to_string())
+            .chain((0..MAX_CLI_ARGUMENTS).map(|index| index.to_string()))
+            .collect::<Vec<_>>();
+        assert!(normalize_docker_args(many).is_err());
+        for command in ["logs api;rm", "logs api|cat", "logs $(whoami)"] {
+            assert!(normalize_docker_args(parse_cli_args(command).unwrap()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn os_command_runner_enforces_timeout() {
+        let result = run_os_command("sleep", &["1".to_string()], Duration::from_millis(10)).await;
+        assert!(matches!(
+            result,
+            Err(crate::error::AppError::ServiceUnavailable(_))
+        ));
     }
 }

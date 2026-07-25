@@ -6,6 +6,7 @@ pub struct Settings {
     pub app_version: String,
     pub app_env: String,
     pub app_port: u16,
+    pub metrics_bearer_token: String,
     pub cors_allow_origins: Vec<String>,
     pub cors_allow_credentials: bool,
     pub admin_manager_web: String,
@@ -13,14 +14,25 @@ pub struct Settings {
     pub admin_api_client_id: String,
     pub admin_api_token_ttl_seconds: i64,
     pub admin_developer_cli_enabled: bool,
+    pub admin_developer_cli_allowed_accounts: Vec<String>,
     pub login_max_failures: usize,
     pub login_failure_window_seconds: u64,
     pub login_block_seconds: u64,
     pub trust_proxy_headers: bool,
+    pub admin_cookie_secure: bool,
     pub admin_cookie_domain: String,
     pub admin_public_cookie_domain: String,
     pub admin_manager_build_on_startup: bool,
+    pub upload_max_concurrency: usize,
+    pub upload_timeout_seconds: u64,
+    pub upload_rate_limit_per_minute: usize,
+    pub public_write_rate_limit_per_minute: usize,
+    pub websocket_max_connections: usize,
+    pub websocket_max_connections_per_ip: usize,
+    pub websocket_idle_timeout_seconds: u64,
+    pub websocket_max_message_bytes: usize,
     pub simple_cache_max_entries: usize,
+    pub simple_cache_max_value_bytes: usize,
     pub redis_enabled: bool,
     pub redis_url: String,
     pub redis_cache_prefix: String,
@@ -39,7 +51,10 @@ pub struct Settings {
     pub db_max_overflow: u32,
     pub db_pool_timeout_seconds: u64,
     pub db_connect_timeout_seconds: u64,
-    pub db_auto_create_tables: bool,
+    pub db_read_timeout_seconds: u64,
+    pub db_write_timeout_seconds: u64,
+    pub db_lock_timeout_seconds: u64,
+    pub db_slow_query_threshold_ms: u64,
     pub db_startup_max_retries: u32,
     pub db_startup_retry_interval_seconds: u64,
 }
@@ -64,6 +79,7 @@ impl Settings {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_env: app_env.clone(),
             app_port: env_u16("APP_PORT", 7878),
+            metrics_bearer_token: env_string("METRICS_BEARER_TOKEN", ""),
             cors_allow_origins,
             cors_allow_credentials: env_bool("CORS_ALLOW_CREDENTIALS", true),
             admin_manager_web: normalize_admin_manager_web_path(
@@ -77,14 +93,38 @@ impl Settings {
                 "ADMIN_DEVELOPER_CLI_ENABLED",
                 default_developer_cli_enabled(&app_env),
             ),
+            admin_developer_cli_allowed_accounts: env_string(
+                "ADMIN_DEVELOPER_CLI_ALLOWED_ACCOUNTS",
+                if is_dev_env_name(&app_env) { "*" } else { "" },
+            )
+            .split(',')
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty())
+            .collect(),
             login_max_failures: env_usize("LOGIN_MAX_FAILURES", 5),
             login_failure_window_seconds: env_u64("LOGIN_FAILURE_WINDOW_SECONDS", 300),
             login_block_seconds: env_u64("LOGIN_BLOCK_SECONDS", 900),
             trust_proxy_headers: env_bool("TRUST_PROXY_HEADERS", false),
+            admin_cookie_secure: env_bool("ADMIN_COOKIE_SECURE", default_cookie_secure(&app_env)),
             admin_cookie_domain: env_string("ADMIN_COOKIE_DOMAIN", ""),
             admin_public_cookie_domain: env_string("ADMIN_PUBLIC_COOKIE_DOMAIN", ""),
-            admin_manager_build_on_startup: env_bool("ADMIN_MANAGER_BUILD_ON_STARTUP", true),
+            admin_manager_build_on_startup: env_bool(
+                "ADMIN_MANAGER_BUILD_ON_STARTUP",
+                is_dev_env_name(&app_env),
+            ),
+            upload_max_concurrency: env_usize("UPLOAD_MAX_CONCURRENCY", 4),
+            upload_timeout_seconds: env_u64("UPLOAD_TIMEOUT_SECONDS", 60),
+            upload_rate_limit_per_minute: env_usize("UPLOAD_RATE_LIMIT_PER_MINUTE", 30),
+            public_write_rate_limit_per_minute: env_usize("PUBLIC_WRITE_RATE_LIMIT_PER_MINUTE", 30),
+            websocket_max_connections: env_usize("WEBSOCKET_MAX_CONNECTIONS", 1000),
+            websocket_max_connections_per_ip: env_usize("WEBSOCKET_MAX_CONNECTIONS_PER_IP", 10),
+            websocket_idle_timeout_seconds: env_u64("WEBSOCKET_IDLE_TIMEOUT_SECONDS", 90),
+            websocket_max_message_bytes: env_usize("WEBSOCKET_MAX_MESSAGE_BYTES", 4096),
             simple_cache_max_entries: env_usize("SIMPLE_CACHE_MAX_ENTRIES", 1024),
+            simple_cache_max_value_bytes: env_usize(
+                "SIMPLE_CACHE_MAX_VALUE_BYTES",
+                2 * 1024 * 1024,
+            ),
             redis_enabled: env_bool("REDIS_ENABLED", true),
             redis_url: env_string("REDIS_URL", "redis://127.0.0.1:6379/0"),
             redis_cache_prefix: env_string("REDIS_CACHE_PREFIX", "nehex:cache:"),
@@ -103,7 +143,10 @@ impl Settings {
             db_max_overflow: env_u32("DB_MAX_OVERFLOW", 20),
             db_pool_timeout_seconds: env_u64("DB_POOL_TIMEOUT", 30),
             db_connect_timeout_seconds: env_u64("DB_CONNECT_TIMEOUT", 5),
-            db_auto_create_tables: env_bool("DB_AUTO_CREATE_TABLES", false),
+            db_read_timeout_seconds: env_u64("DB_READ_TIMEOUT", 15),
+            db_write_timeout_seconds: env_u64("DB_WRITE_TIMEOUT", 15),
+            db_lock_timeout_seconds: env_u64("DB_LOCK_TIMEOUT", 5),
+            db_slow_query_threshold_ms: env_u64("DB_SLOW_QUERY_THRESHOLD_MS", 500),
             db_startup_max_retries: env_u32("DB_STARTUP_MAX_RETRIES", 30),
             db_startup_retry_interval_seconds: env_u64("DB_STARTUP_RETRY_INTERVAL_SECONDS", 2),
         }
@@ -140,6 +183,10 @@ fn is_dev_env_name(value: &str) -> bool {
 
 fn default_developer_cli_enabled(app_env: &str) -> bool {
     is_dev_env_name(app_env)
+}
+
+fn default_cookie_secure(app_env: &str) -> bool {
+    !is_dev_env_name(app_env)
 }
 
 pub fn normalize_admin_manager_web_path(value: Option<&str>, fallback: &str) -> String {
@@ -254,7 +301,7 @@ fn url_encode(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_developer_cli_enabled, is_dev_env_name};
+    use super::{default_cookie_secure, default_developer_cli_enabled, is_dev_env_name};
 
     #[test]
     fn recognizes_development_environment_names() {
@@ -271,5 +318,12 @@ mod tests {
         assert!(default_developer_cli_enabled("test"));
         assert!(!default_developer_cli_enabled("prod"));
         assert!(!default_developer_cli_enabled("production"));
+    }
+
+    #[test]
+    fn secure_admin_cookie_is_enabled_by_default_outside_development() {
+        assert!(!default_cookie_secure("dev"));
+        assert!(!default_cookie_secure("test"));
+        assert!(default_cookie_secure("production"));
     }
 }

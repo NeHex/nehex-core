@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT setting_key, setting_type::text AS setting_type, setting_content,\n               description, updated_at, created_at\n        FROM settings\n        WHERE setting_key = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "setting_key",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "setting_type",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "setting_content",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "description",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 4,
+        "name": "updated_at",
+        "type_info": "Timestamp"
+      },
+      {
+        "ordinal": 5,
+        "name": "created_at",
+        "type_info": "Timestamp"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "9951c28cd41f662eb509f1ad1789e4773fe2ef2514666c31f8c60bc268a9666d"
+}

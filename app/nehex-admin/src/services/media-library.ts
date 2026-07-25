@@ -18,6 +18,7 @@ export type MediaImageItem = {
   file_name: string | null
   content_type: string | null
   size_bytes: number
+  is_public: boolean
   create_time: string
 }
 
@@ -85,6 +86,7 @@ function normalizeMediaImageItem(raw: unknown): MediaImageItem {
     file_name: source.file_name == null ? null : String(source.file_name).trim(),
     content_type: source.content_type == null ? null : String(source.content_type).trim(),
     size_bytes: Math.max(0, Number(source.size_bytes) || 0),
+    is_public: source.is_public !== false,
     create_time: String(source.create_time || ''),
   }
 }

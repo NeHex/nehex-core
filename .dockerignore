@@ -1,5 +1,8 @@
 .git
 .gitignore
+.env
+.env.*
+!.env.example
 .venv
 venv
 __pycache__
@@ -13,4 +16,15 @@ app/nehex-admin/node_modules
 app/nehex-admin/dist
 
 *.log
+storage
+backups
+logs
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.jks
+*.keystore
 .DS_Store

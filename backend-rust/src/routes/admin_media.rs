@@ -5,9 +5,14 @@ use axum::{
 };
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
+use std::path::PathBuf;
+use tokio::io::AsyncWriteExt;
+use tokio::time::{Duration, timeout};
 
 use crate::{
+    background_job_service,
     error::{AppError, AppResult},
     state::AppState,
     storage_local,
@@ -41,6 +46,7 @@ struct MediaImageItem {
     file_name: Option<String>,
     content_type: Option<String>,
     size_bytes: i64,
+    is_public: bool,
     create_time: NaiveDateTime,
 }
 
@@ -93,12 +99,235 @@ pub struct MediaImageMovePayload {
     folder_id: Option<i64>,
 }
 
+#[derive(Deserialize)]
+pub struct MediaImageVisibilityPayload {
+    is_public: bool,
+}
+
+#[derive(Deserialize)]
+pub struct DirectUploadCreatePayload {
+    file_name: String,
+    content_type: String,
+    size_bytes: u64,
+}
+
+#[derive(Serialize)]
+pub struct DirectUploadCreateResponse {
+    data: DirectUploadCreateData,
+}
+
+#[derive(Serialize)]
+struct DirectUploadCreateData {
+    provider: String,
+    key: String,
+    upload_url: String,
+    expires_seconds: u64,
+    completion_token: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct DirectUploadCompletePayload {
+    provider: String,
+    key: String,
+    file_name: String,
+    content_type: String,
+    size_bytes: u64,
+    completion_token: String,
+}
+
+pub async fn admin_create_direct_upload(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    Json(payload): Json<DirectUploadCreatePayload>,
+) -> AppResult<Json<DirectUploadCreateResponse>> {
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    enforce_upload_rate_limit(&state, &principal.account).await?;
+    let intent = storage_local::create_presigned_direct_upload(
+        &state,
+        &payload.file_name,
+        &payload.content_type,
+        payload.size_bytes,
+    )
+    .await?;
+    let completion_token = random_direct_upload_token();
+    let token_hash = hex::encode(Sha256::digest(completion_token.as_bytes()));
+    let binding = direct_upload_binding(
+        &principal.account,
+        &intent.provider,
+        &intent.key,
+        &payload.file_name,
+        &payload.content_type,
+        payload.size_bytes,
+    );
+    state
+        .security_store
+        .issue_one_time_confirmation(&token_hash, &binding, intent.expires_seconds)
+        .await?;
+    Ok(Json(DirectUploadCreateResponse {
+        data: DirectUploadCreateData {
+            provider: intent.provider,
+            key: intent.key,
+            upload_url: intent.upload_url,
+            expires_seconds: intent.expires_seconds,
+            completion_token,
+        },
+    }))
+}
+
+pub async fn admin_complete_direct_upload(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    Json(payload): Json<DirectUploadCompletePayload>,
+) -> AppResult<Json<AdminMediaImageDetailResponse>> {
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    validate_direct_upload_completion(&state, &principal.account, &payload).await?;
+    let data = complete_direct_upload(&state, payload).await?;
+    Ok(Json(AdminMediaImageDetailResponse { data }))
+}
+
+pub async fn admin_complete_direct_upload_job(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    Json(payload): Json<DirectUploadCompletePayload>,
+) -> AppResult<Json<background_job_service::BackgroundJobCreatedResponse>> {
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    validate_direct_upload_completion(&state, &principal.account, &payload).await?;
+    let dedupe_key = format!(
+        "direct-upload-complete:{}:{}",
+        payload.provider.trim().to_ascii_lowercase(),
+        payload.key.trim()
+    );
+    let job_id = background_job_service::spawn(
+        &state,
+        "media.direct_upload_complete",
+        &principal.account,
+        background_job_service::JobOptions {
+            max_attempts: 3,
+            dedupe_key: Some(dedupe_key),
+        },
+        move |state| {
+            let payload = payload.clone();
+            Box::pin(async move {
+                let image = complete_direct_upload(&state, payload).await?;
+                serde_json::to_value(image).map_err(|error| {
+                    AppError::internal(format!("Failed to serialize media job result: {error}"))
+                })
+            })
+        },
+    )
+    .await?;
+    Ok(Json(background_job_service::created_response(job_id)))
+}
+
+async fn validate_direct_upload_completion(
+    state: &AppState,
+    account: &str,
+    payload: &DirectUploadCompletePayload,
+) -> AppResult<()> {
+    let token_hash = hex::encode(Sha256::digest(payload.completion_token.trim().as_bytes()));
+    let binding = direct_upload_binding(
+        account,
+        &payload.provider,
+        &payload.key,
+        &payload.file_name,
+        &payload.content_type,
+        payload.size_bytes,
+    );
+    if !state
+        .security_store
+        .consume_one_time_confirmation(&token_hash, &binding)
+        .await?
+    {
+        return Err(AppError::Forbidden(
+            "Direct upload completion token is invalid or expired".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn complete_direct_upload(
+    state: &AppState,
+    payload: DirectUploadCompletePayload,
+) -> AppResult<MediaImageItem> {
+    let _permit = state
+        .upload_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests(crate::i18n::current_message("upload.too_many")))?;
+    let staging = storage_local::download_direct_upload(
+        state,
+        &payload.provider,
+        &payload.key,
+        payload.size_bytes,
+    )
+    .await?;
+    if !staging
+        .content_type
+        .trim()
+        .eq_ignore_ascii_case(payload.content_type.trim())
+    {
+        let _ = storage_local::delete_uploaded_object(state, &payload.provider, &payload.key).await;
+        return Err(AppError::Unprocessable(
+            "Direct upload object content_type does not match the signed request".to_string(),
+        ));
+    }
+    let upload = storage_local::upload_file_from_path(
+        state,
+        &payload.file_name,
+        &payload.content_type,
+        &staging.path,
+        staging.size_bytes,
+        false,
+    )
+    .await?;
+    let row_result = sqlx::query(
+        r#"
+        INSERT INTO media_image (folder_id, provider, storage_key, url, file_name, content_type, size_bytes, is_public)
+        VALUES (NULL, $1, $2, $3, $4, $5, $6, FALSE)
+        RETURNING id::bigint AS id, folder_id::bigint AS folder_id, provider, storage_key,
+                  url, file_name, content_type, size_bytes::bigint AS size_bytes,
+                  is_public, create_time
+        "#,
+    )
+    .bind(upload.provider.clone())
+    .bind(upload.key.clone())
+    .bind(upload.url.clone())
+    .bind(payload.file_name)
+    .bind(upload.content_type)
+    .bind(upload.size_bytes.min(i64::MAX as u64) as i64)
+    .fetch_one(&state.db_pool)
+    .await;
+    let row = match row_result {
+        Ok(row) => row,
+        Err(error) => {
+            let _ =
+                storage_local::delete_uploaded_object(state, &upload.provider, &upload.key).await;
+            return Err(map_unique_violation("Image record already exists")(error));
+        }
+    };
+    if let Err(error) =
+        storage_local::delete_uploaded_object(state, &payload.provider, &payload.key).await
+    {
+        tracing::warn!(
+            storage_provider = %payload.provider,
+            storage_key = %payload.key,
+            error = %error,
+            "failed to clean direct upload staging object"
+        );
+    }
+    crate::metrics::record_upload(upload.size_bytes);
+    Ok(map_media_image_item(row))
+}
+
 pub async fn admin_get_media_library(
     State(state): State<AppState>,
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminMediaLibraryResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let folders = sqlx::query_as::<_, MediaFolderItem>(
         r#"
@@ -138,7 +367,7 @@ pub async fn admin_get_media_folder_images(
     headers: HeaderMap,
     Path(folder_id): Path<i64>,
 ) -> AppResult<Json<AdminMediaImageListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     if folder_id <= 0 {
         return Err(AppError::not_found("Media folder not found"));
     }
@@ -166,6 +395,7 @@ pub async fn admin_get_media_folder_images(
             file_name,
             content_type,
             size_bytes::bigint AS size_bytes,
+            is_public,
             create_time
         FROM media_image
         WHERE folder_id = $1
@@ -190,7 +420,7 @@ pub async fn admin_create_media_folder(
     headers: HeaderMap,
     Json(payload): Json<MediaFolderNamePayload>,
 ) -> AppResult<Json<AdminMediaFolderDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let name = normalize_required_text(payload.name, "name")?;
 
     let data = sqlx::query_as::<_, MediaFolderItem>(
@@ -215,7 +445,7 @@ pub async fn admin_rename_media_folder(
     Path(folder_id): Path<i64>,
     Json(payload): Json<MediaFolderNamePayload>,
 ) -> AppResult<Json<AdminMediaFolderDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let name = normalize_required_text(payload.name, "name")?;
 
     let data = sqlx::query_as::<_, MediaFolderItem>(
@@ -249,7 +479,7 @@ pub async fn admin_delete_media_folder(
     headers: HeaderMap,
     Path(folder_id): Path<i64>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let mut tx =
         state.db_pool.begin().await.map_err(|error| {
@@ -297,16 +527,35 @@ pub async fn admin_upload_media_image(
     headers: HeaderMap,
     multipart: Multipart,
 ) -> AppResult<Json<AdminMediaImageDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
-    let (file_name, content_type, bytes) = read_multipart_file(multipart).await?;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    enforce_upload_rate_limit(&state, &principal.account).await?;
+    let _permit = state
+        .upload_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests(crate::i18n::current_message("upload.too_many")))?;
+    let upload_file = timeout(
+        Duration::from_secs(state.settings.upload_timeout_seconds.max(1)),
+        read_multipart_file(multipart, 200 * 1024 * 1024),
+    )
+    .await
+    .map_err(|_| AppError::Unprocessable(crate::i18n::current_message("upload.timeout")))??;
 
-    let upload =
-        storage_local::upload_local_file(&state, &file_name, &content_type, &bytes, false).await?;
+    let upload = storage_local::upload_file_from_path(
+        &state,
+        &upload_file.file_name,
+        &upload_file.content_type,
+        &upload_file.path,
+        upload_file.size_bytes,
+        false,
+    )
+    .await?;
+    crate::metrics::record_upload(upload_file.size_bytes);
 
-    let row = sqlx::query(
+    let row_result = sqlx::query(
         r#"
-        INSERT INTO media_image (folder_id, provider, storage_key, url, file_name, content_type, size_bytes)
-        VALUES (NULL, $1, $2, $3, $4, $5, $6)
+        INSERT INTO media_image (folder_id, provider, storage_key, url, file_name, content_type, size_bytes, is_public)
+        VALUES (NULL, $1, $2, $3, $4, $5, $6, FALSE)
         RETURNING
             id::bigint AS id,
             folder_id::bigint AS folder_id,
@@ -322,12 +571,27 @@ pub async fn admin_upload_media_image(
     .bind(upload.provider.clone())
     .bind(upload.key.clone())
     .bind(upload.url.clone())
-    .bind(file_name)
-    .bind(content_type)
-    .bind(bytes.len() as i64)
+    .bind(upload_file.file_name.clone())
+    .bind(upload.content_type)
+    .bind(upload.size_bytes.min(i64::MAX as u64) as i64)
     .fetch_one(&state.db_pool)
-    .await
-    .map_err(map_unique_violation("Image record already exists"))?;
+    .await;
+    let row = match row_result {
+        Ok(row) => row,
+        Err(error) => {
+            if let Err(cleanup_error) =
+                storage_local::delete_uploaded_object(&state, &upload.provider, &upload.key).await
+            {
+                tracing::error!(
+                    storage_provider = %upload.provider,
+                    storage_key = %upload.key,
+                    error = %cleanup_error,
+                    "failed to compensate media upload after database error"
+                );
+            }
+            return Err(map_unique_violation("Image record already exists")(error));
+        }
+    };
 
     Ok(Json(AdminMediaImageDetailResponse {
         data: map_media_image_item(row),
@@ -340,7 +604,7 @@ pub async fn admin_move_media_images(
     headers: HeaderMap,
     Json(payload): Json<MediaImageMovePayload>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let mut ids = payload
         .ids
@@ -392,21 +656,61 @@ pub async fn admin_delete_media_image(
     headers: HeaderMap,
     Path(image_id): Path<i64>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
-    let deleted = sqlx::query("DELETE FROM media_image WHERE id = $1")
+    let mut tx = state.db_pool.begin().await.map_err(|error| {
+        AppError::internal(format!("Failed to start media delete transaction: {error}"))
+    })?;
+    let media =
+        sqlx::query("SELECT provider, storage_key FROM media_image WHERE id = $1 FOR UPDATE")
+            .bind(image_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| AppError::internal(format!("Failed to load media image: {error}")))?
+            .ok_or_else(|| AppError::not_found("Media image not found"))?;
+    let provider = media.try_get::<String, _>("provider").unwrap_or_default();
+    let storage_key = media
+        .try_get::<String, _>("storage_key")
+        .unwrap_or_default();
+    storage_local::delete_uploaded_object(&state, &provider, &storage_key).await?;
+    sqlx::query("DELETE FROM media_image WHERE id = $1")
         .bind(image_id)
-        .execute(&state.db_pool)
+        .execute(&mut *tx)
         .await
         .map_err(|error| AppError::internal(format!("Failed to delete media image: {error}")))?;
-
-    if deleted.rows_affected() == 0 {
-        return Err(AppError::not_found("Media image not found"));
-    }
+    tx.commit().await.map_err(|error| {
+        AppError::internal(format!("Failed to commit media image delete: {error}"))
+    })?;
 
     Ok(Json(AdminActionResponse {
         success: true,
         message: "Media image deleted".to_string(),
+    }))
+}
+
+pub async fn admin_update_media_image_visibility(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    Path(image_id): Path<i64>,
+    Json(payload): Json<MediaImageVisibilityPayload>,
+) -> AppResult<Json<AdminMediaImageDetailResponse>> {
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let row = sqlx::query(
+        r#"
+        UPDATE media_image SET is_public = $2 WHERE id = $1
+        RETURNING id::bigint AS id, folder_id::bigint AS folder_id, provider, storage_key,
+            url, file_name, content_type, size_bytes::bigint AS size_bytes, is_public, create_time
+        "#,
+    )
+    .bind(image_id)
+    .bind(payload.is_public)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|error| AppError::internal(format!("Failed to update media visibility: {error}")))?
+    .ok_or_else(|| AppError::not_found("Media image not found"))?;
+    Ok(Json(AdminMediaImageDetailResponse {
+        data: map_media_image_item(row),
     }))
 }
 
@@ -416,28 +720,62 @@ pub async fn admin_upload_storage_image(
     headers: HeaderMap,
     multipart: Multipart,
 ) -> AppResult<Json<AdminStorageUploadResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
-    let (file_name, content_type, bytes) = read_multipart_file(multipart).await?;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    enforce_upload_rate_limit(&state, &principal.account).await?;
+    let _permit = state
+        .upload_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests(crate::i18n::current_message("upload.too_many")))?;
+    let upload_file = timeout(
+        Duration::from_secs(state.settings.upload_timeout_seconds.max(1)),
+        read_multipart_file(multipart, 20 * 1024 * 1024),
+    )
+    .await
+    .map_err(|_| AppError::Unprocessable(crate::i18n::current_message("upload.timeout")))??;
 
-    let upload =
-        storage_local::upload_local_file(&state, &file_name, &content_type, &bytes, true).await?;
+    let upload = storage_local::upload_file_from_path(
+        &state,
+        &upload_file.file_name,
+        &upload_file.content_type,
+        &upload_file.path,
+        upload_file.size_bytes,
+        true,
+    )
+    .await?;
+    crate::metrics::record_upload(upload_file.size_bytes);
 
-    let row = sqlx::query(
+    let row_result = sqlx::query(
         r#"
-        INSERT INTO media_image (folder_id, provider, storage_key, url, file_name, content_type, size_bytes)
-        VALUES (NULL, $1, $2, $3, $4, $5, $6)
+        INSERT INTO media_image (folder_id, provider, storage_key, url, file_name, content_type, size_bytes, is_public)
+        VALUES (NULL, $1, $2, $3, $4, $5, $6, FALSE)
         RETURNING provider, storage_key, url
         "#,
     )
     .bind(upload.provider.clone())
     .bind(upload.key.clone())
     .bind(upload.url.clone())
-    .bind(file_name)
-    .bind(content_type)
-    .bind(bytes.len() as i64)
+    .bind(upload_file.file_name.clone())
+    .bind(upload.content_type)
+    .bind(upload.size_bytes.min(i64::MAX as u64) as i64)
     .fetch_one(&state.db_pool)
-    .await
-    .map_err(map_unique_violation("Image record already exists"))?;
+    .await;
+    let row = match row_result {
+        Ok(row) => row,
+        Err(error) => {
+            if let Err(cleanup_error) =
+                storage_local::delete_uploaded_object(&state, &upload.provider, &upload.key).await
+            {
+                tracing::error!(
+                    storage_provider = %upload.provider,
+                    storage_key = %upload.key,
+                    error = %cleanup_error,
+                    "failed to compensate storage image upload after database error"
+                );
+            }
+            return Err(map_unique_violation("Image record already exists")(error));
+        }
+    };
 
     Ok(Json(AdminStorageUploadResponse {
         data: AdminStorageUploadData {
@@ -452,7 +790,24 @@ pub async fn admin_upload_storage_image(
     }))
 }
 
-async fn read_multipart_file(mut multipart: Multipart) -> AppResult<(String, String, Vec<u8>)> {
+struct TempUploadFile {
+    file_name: String,
+    content_type: String,
+    path: PathBuf,
+    size_bytes: u64,
+}
+
+impl Drop for TempUploadFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+async fn read_multipart_file(
+    mut multipart: Multipart,
+    max_bytes: u64,
+) -> AppResult<TempUploadFile> {
+    let mut upload = None;
     loop {
         let field = multipart.next_field().await.map_err(|error| {
             AppError::Unprocessable(format!("Invalid multipart payload: {error}"))
@@ -462,7 +817,15 @@ async fn read_multipart_file(mut multipart: Multipart) -> AppResult<(String, Str
         };
 
         if field.name() != Some("file") {
-            continue;
+            return Err(AppError::Unprocessable(
+                "Only the multipart field `file` is allowed".to_string(),
+            ));
+        }
+
+        if upload.is_some() {
+            return Err(AppError::Unprocessable(
+                "Only one upload file is allowed".to_string(),
+            ));
         }
 
         let file_name = field
@@ -470,21 +833,63 @@ async fn read_multipart_file(mut multipart: Multipart) -> AppResult<(String, Str
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "upload.bin".to_string());
+        if file_name.chars().count() > 255 {
+            return Err(AppError::Unprocessable(
+                "Upload file name is too long".to_string(),
+            ));
+        }
         let content_type = field
             .content_type()
             .map(|value| value.trim().to_string())
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        let bytes = field
-            .bytes()
+        let path = std::env::temp_dir().join(format!("nehex-upload-{}", uuid::Uuid::new_v4()));
+        let mut output = tokio::fs::File::create(&path).await.map_err(|error| {
+            AppError::internal(format!("Failed to create upload temp file: {error}"))
+        })?;
+        let mut field = field;
+        let mut size_bytes = 0_u64;
+        while let Some(chunk) = field
+            .chunk()
             .await
-            .map_err(|error| AppError::Unprocessable(format!("Invalid upload file: {error}")))?;
-
-        return Ok((file_name, content_type, bytes.to_vec()));
+            .map_err(|error| AppError::Unprocessable(format!("Invalid upload file: {error}")))?
+        {
+            size_bytes = size_bytes.saturating_add(chunk.len() as u64);
+            if size_bytes > max_bytes {
+                drop(output);
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(AppError::Unprocessable(format!(
+                    "Upload file exceeds {} MB",
+                    max_bytes / 1024 / 1024
+                )));
+            }
+            output.write_all(&chunk).await.map_err(|error| {
+                AppError::internal(format!("Failed to write upload temp file: {error}"))
+            })?;
+        }
+        output.flush().await.map_err(|error| {
+            AppError::internal(format!("Failed to flush upload temp file: {error}"))
+        })?;
+        upload = Some(TempUploadFile {
+            file_name,
+            content_type,
+            path,
+            size_bytes,
+        });
     }
 
-    Err(AppError::Unprocessable(
-        "Missing upload file field `file`".to_string(),
-    ))
+    upload.ok_or_else(|| AppError::Unprocessable("Missing upload file field `file`".to_string()))
+}
+
+async fn enforce_upload_rate_limit(state: &AppState, account: &str) -> AppResult<()> {
+    let account_hash = hex::encode(Sha256::digest(account.trim().as_bytes()));
+    state
+        .security_store
+        .consume_rate_limit(
+            &format!("upload:account:{account_hash}"),
+            state.settings.upload_rate_limit_per_minute,
+            60,
+        )
+        .await
 }
 
 async fn query_media_images(
@@ -502,6 +907,7 @@ async fn query_media_images(
             file_name,
             content_type,
             size_bytes::bigint AS size_bytes,
+            is_public,
             create_time
         FROM media_image
         {where_clause}
@@ -527,7 +933,7 @@ fn map_media_image_item(row: sqlx::postgres::PgRow) -> MediaImageItem {
         .unwrap_or_else(|_| "local".to_string());
     let key = row.try_get::<String, _>("storage_key").unwrap_or_default();
     let raw_url = row.try_get::<String, _>("url").unwrap_or_default();
-    let resolved_url = if provider == "hi168_s3" && !key.trim().is_empty() {
+    let resolved_url = if is_external_storage_provider(&provider) && !key.trim().is_empty() {
         storage_local::build_object_proxy_path(&key)
     } else {
         raw_url
@@ -546,10 +952,47 @@ fn map_media_image_item(row: sqlx::postgres::PgRow) -> MediaImageItem {
             .try_get::<i64, _>("size_bytes")
             .unwrap_or_default()
             .max(0),
+        is_public: row.try_get::<bool, _>("is_public").unwrap_or(true),
         create_time: row
             .try_get::<NaiveDateTime, _>("create_time")
             .unwrap_or_else(|_| chrono::Utc::now().naive_utc()),
     }
+}
+
+fn is_external_storage_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "r2" | "s3" | "aliyun_oss" | "oss" | "hi168_s3"
+    )
+}
+
+fn random_direct_upload_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0_u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn direct_upload_binding(
+    account: &str,
+    provider: &str,
+    key: &str,
+    file_name: &str,
+    content_type: &str,
+    size_bytes: u64,
+) -> String {
+    hex::encode(Sha256::digest(
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            account.trim(),
+            provider.trim().to_ascii_lowercase(),
+            key.trim(),
+            file_name.trim(),
+            content_type.trim().to_ascii_lowercase(),
+            size_bytes
+        )
+        .as_bytes(),
+    ))
 }
 
 fn detect_media_type(content_type: Option<&str>, file_name: Option<&str>) -> String {
@@ -616,5 +1059,18 @@ fn map_unique_violation(message: &'static str) -> impl Fn(sqlx::Error) -> AppErr
         } else {
             AppError::internal(format!("Database operation failed: {error}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_external_storage_provider;
+
+    #[test]
+    fn external_storage_providers_use_application_proxy_urls() {
+        for provider in ["r2", "s3", "aliyun_oss", "oss", "hi168_s3"] {
+            assert!(is_external_storage_provider(provider));
+        }
+        assert!(!is_external_storage_provider("local"));
     }
 }

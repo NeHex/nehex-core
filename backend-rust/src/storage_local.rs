@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -10,11 +9,12 @@ use aws_sdk_s3::{
 };
 use chrono::{Datelike, Timelike, Utc};
 use rand::RngCore;
-use sqlx::Row;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 use crate::{
     error::{AppError, AppResult},
+    settings_repository::{self, SettingKey, SettingsSnapshot, keys},
     state::AppState,
 };
 
@@ -23,40 +23,10 @@ const DEFAULT_LOCAL_PATH_RULE: &str = "/{year}-{month}/{day}/{random_name}.{file
 const DEFAULT_LOCAL_URL_PREFIX: &str = "/storage";
 const DEFAULT_OBJECT_PROXY_URL_PREFIX: &str = "/storage/object";
 const MAX_IMAGE_SIZE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = 80_000_000;
 const MAX_MEDIA_SIZE_BYTES: usize = 200 * 1024 * 1024;
 const DEFAULT_HI168_SIGNED_URL_EXPIRES_SECONDS: u64 = 3600;
-
-const STORAGE_PROVIDER_KEY: &str = "object_storage_provider";
-const STORAGE_ENABLED_KEY: &str = "object_storage_enabled";
-const STORAGE_PUBLIC_BASE_URL_KEY: &str = "object_storage_public_base_url";
-const STORAGE_LOCAL_ROOT_KEY: &str = "object_storage_local_root";
-const STORAGE_LOCAL_PATH_RULE_KEY: &str = "object_storage_local_path_rule";
-const STORAGE_R2_ENDPOINT_KEY: &str = "object_storage_r2_endpoint";
-const STORAGE_R2_BUCKET_KEY: &str = "object_storage_r2_bucket";
-const STORAGE_R2_ACCESS_KEY_ID_KEY: &str = "object_storage_r2_access_key_id";
-const STORAGE_R2_SECRET_ACCESS_KEY_KEY: &str = "object_storage_r2_secret_access_key";
-const STORAGE_R2_REGION_KEY: &str = "object_storage_r2_region";
-const STORAGE_S3_ENDPOINT_KEY: &str = "object_storage_s3_endpoint";
-const STORAGE_S3_BUCKET_KEY: &str = "object_storage_s3_bucket";
-const STORAGE_S3_ACCESS_KEY_ID_KEY: &str = "object_storage_s3_access_key_id";
-const STORAGE_S3_SECRET_ACCESS_KEY_KEY: &str = "object_storage_s3_secret_access_key";
-const STORAGE_S3_REGION_KEY: &str = "object_storage_s3_region";
-const STORAGE_HI168_S3_ENDPOINT_KEY: &str = "object_storage_hi168_s3_endpoint";
-const STORAGE_HI168_S3_BUCKET_KEY: &str = "object_storage_hi168_s3_bucket";
-const STORAGE_HI168_S3_ACCESS_KEY_ID_KEY: &str = "object_storage_hi168_s3_access_key_id";
-const STORAGE_HI168_S3_SECRET_ACCESS_KEY_KEY: &str = "object_storage_hi168_s3_secret_access_key";
-const STORAGE_HI168_S3_REGION_KEY: &str = "object_storage_hi168_s3_region";
-const STORAGE_ALIYUN_OSS_ENDPOINT_KEY: &str = "object_storage_aliyun_oss_endpoint";
-const STORAGE_ALIYUN_OSS_BUCKET_KEY: &str = "object_storage_aliyun_oss_bucket";
-const STORAGE_ALIYUN_OSS_ACCESS_KEY_ID_KEY: &str = "object_storage_aliyun_oss_access_key_id";
-const STORAGE_ALIYUN_OSS_SECRET_ACCESS_KEY_KEY: &str =
-    "object_storage_aliyun_oss_secret_access_key";
-const STORAGE_ALIYUN_OSS_REGION_KEY: &str = "object_storage_aliyun_oss_region";
-
-const LEGACY_STORAGE_OSS_ENDPOINT_KEY: &str = "object_storage_oss_endpoint";
-const LEGACY_STORAGE_OSS_BUCKET_KEY: &str = "object_storage_oss_bucket";
-const LEGACY_STORAGE_OSS_ACCESS_KEY_ID_KEY: &str = "object_storage_oss_access_key_id";
-const LEGACY_STORAGE_OSS_SECRET_ACCESS_KEY_KEY: &str = "object_storage_oss_secret_access_key";
+const DIRECT_UPLOAD_EXPIRES_SECONDS: u64 = 900;
 
 const BLOCKED_FILE_EXTENSIONS: &[&str] = &[
     "html", "htm", "js", "mjs", "cjs", "ts", "tsx", "jsx", "php", "py", "sh", "bash", "zsh", "bat",
@@ -79,6 +49,110 @@ pub struct LocalUploadResult {
     pub provider: String,
     pub key: String,
     pub url: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+}
+
+pub struct DirectUploadIntent {
+    pub provider: String,
+    pub key: String,
+    pub upload_url: String,
+    pub expires_seconds: u64,
+}
+
+pub struct DownloadedStorageObject {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub content_type: String,
+}
+
+impl Drop for DownloadedStorageObject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct ValidatedUpload {
+    content_type: String,
+    extension: String,
+}
+
+struct SanitizedImageFile {
+    path: PathBuf,
+}
+
+impl Drop for SanitizedImageFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImageKind {
+    Jpeg,
+    Png,
+    Webp,
+    Gif,
+    Bmp,
+    Avif,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MediaKind {
+    Mp4,
+    Webm,
+    Mp3,
+    Wav,
+    Ogg,
+    Flac,
+}
+
+impl MediaKind {
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Mp4 => "video/mp4",
+            Self::Webm => "video/webm",
+            Self::Mp3 => "audio/mpeg",
+            Self::Wav => "audio/wav",
+            Self::Ogg => "audio/ogg",
+            Self::Flac => "audio/flac",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Webm => "webm",
+            Self::Mp3 => "mp3",
+            Self::Wav => "wav",
+            Self::Ogg => "ogg",
+            Self::Flac => "flac",
+        }
+    }
+}
+
+impl ImageKind {
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+            Self::Webp => "image/webp",
+            Self::Gif => "image/gif",
+            Self::Bmp => "image/bmp",
+            Self::Avif => "image/avif",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+            Self::Webp => "webp",
+            Self::Gif => "gif",
+            Self::Bmp => "bmp",
+            Self::Avif => "avif",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -127,26 +201,45 @@ struct S3ProviderConfig {
     access_key_id: String,
     secret_access_key: String,
     region: String,
-    default_virtual_hosted_url: bool,
-    public_base_url: String,
 }
 
-pub async fn upload_local_file(
+pub async fn upload_file_from_path(
     state: &AppState,
     file_name: &str,
     content_type: &str,
-    content: &[u8],
+    source_path: &Path,
+    size_bytes: u64,
     image_only: bool,
 ) -> AppResult<LocalUploadResult> {
-    if file_name.trim().is_empty() {
-        return Err(AppError::Unprocessable("file is required".to_string()));
+    let mut source = tokio::fs::File::open(source_path)
+        .await
+        .map_err(|error| AppError::internal(format!("Failed to open upload temp file: {error}")))?;
+    let mut prefix = vec![0_u8; 4096.min(size_bytes as usize)];
+    if !prefix.is_empty() {
+        use tokio::io::AsyncReadExt;
+        source.read_exact(&mut prefix).await.map_err(|error| {
+            AppError::Unprocessable(format!("Failed to inspect upload content: {error}"))
+        })?;
     }
-
-    if image_only {
-        validate_image_file(file_name, content_type, content)?;
+    let validated = if image_only {
+        validate_image_file_with_size(file_name, content_type, &prefix, size_bytes)?
     } else {
-        validate_media_file(file_name, content_type, content)?;
-    }
+        validate_media_file_with_size(file_name, content_type, &prefix, size_bytes)?
+    };
+
+    let sanitized_image = if validated.content_type.starts_with("image/") {
+        Some(reencode_image(source_path, &validated.extension).await?)
+    } else {
+        None
+    };
+    let upload_source_path = sanitized_image
+        .as_ref()
+        .map(|file| file.path.as_path())
+        .unwrap_or(source_path);
+    let stored_size_bytes = tokio::fs::metadata(upload_source_path)
+        .await
+        .map_err(|error| AppError::internal(format!("Failed to inspect upload file: {error}")))?
+        .len();
 
     let config = load_storage_config(state).await?;
     if !config.enabled {
@@ -154,30 +247,67 @@ pub async fn upload_local_file(
             "Object storage is disabled".to_string(),
         ));
     }
-
-    let extension = guess_file_extension(file_name, content_type);
-    let key = build_object_key(&config.local_path_rule, &extension);
-
+    let key = build_object_key(&config.local_path_rule, &validated.extension);
     let (provider_name, url) = match config.provider {
         StorageProvider::Local => {
-            let local_url = upload_local_to_filesystem(state, &config, &key, content).await?;
-            ("local".to_string(), local_url)
+            let url =
+                upload_local_path_to_filesystem(state, &config, &key, upload_source_path).await?;
+            ("local".to_string(), url)
         }
         StorageProvider::R2 => {
-            let url = upload_r2_file(&config, &key, content_type, content).await?;
-            ("r2".to_string(), url)
+            let provider = r2_provider(&config);
+            upload_s3_compatible_path(
+                &provider,
+                &key,
+                &validated.content_type,
+                upload_source_path,
+                true,
+                false,
+            )
+            .await?;
+            ("r2".to_string(), build_object_proxy_url("", &key))
         }
         StorageProvider::S3 => {
-            let url = upload_s3_file(&config, &key, content_type, content).await?;
-            ("s3".to_string(), url)
-        }
-        StorageProvider::Hi168S3 => {
-            let url = upload_hi168_s3_file(&config, &key, content_type, content).await?;
-            ("hi168_s3".to_string(), url)
+            let provider = s3_provider(&config);
+            upload_s3_compatible_path(
+                &provider,
+                &key,
+                &validated.content_type,
+                upload_source_path,
+                true,
+                true,
+            )
+            .await?;
+            ("s3".to_string(), build_object_proxy_url("", &key))
         }
         StorageProvider::AliyunOss => {
-            let url = upload_aliyun_oss_file(&config, &key, content_type, content).await?;
-            ("aliyun_oss".to_string(), url)
+            let provider = aliyun_provider(&config);
+            upload_s3_compatible_path(
+                &provider,
+                &key,
+                &validated.content_type,
+                upload_source_path,
+                true,
+                true,
+            )
+            .await?;
+            ("aliyun_oss".to_string(), build_object_proxy_url("", &key))
+        }
+        StorageProvider::Hi168S3 => {
+            let mut provider = hi168_provider(&config);
+            if provider.region.trim().is_empty() || provider.region.eq_ignore_ascii_case("auto") {
+                provider.region = "us-east-1".to_string();
+            }
+            upload_s3_compatible_path(
+                &provider,
+                &key,
+                &validated.content_type,
+                upload_source_path,
+                false,
+                true,
+            )
+            .await?;
+            ("hi168_s3".to_string(), build_object_proxy_url("", &key))
         }
     };
 
@@ -185,7 +315,132 @@ pub async fn upload_local_file(
         provider: provider_name,
         key,
         url,
+        content_type: validated.content_type,
+        size_bytes: stored_size_bytes,
     })
+}
+
+pub async fn create_presigned_direct_upload(
+    state: &AppState,
+    file_name: &str,
+    content_type: &str,
+    size_bytes: u64,
+) -> AppResult<DirectUploadIntent> {
+    validate_direct_upload_declaration(file_name, content_type, size_bytes)?;
+    let config = load_storage_config(state).await?;
+    if !config.enabled {
+        return Err(AppError::Unprocessable(
+            "Object storage is disabled".to_string(),
+        ));
+    }
+    let (provider_name, provider) = active_external_provider(&config)?;
+    let extension = file_extension(file_name);
+    let extension = if extension.is_empty() {
+        "bin".to_string()
+    } else {
+        extension
+    };
+    let key = format!(
+        "direct-upload/{:04}{:02}{:02}/{}.{}",
+        Utc::now().year(),
+        Utc::now().month(),
+        Utc::now().day(),
+        random_name(16),
+        extension
+    );
+    let upload_url = presign_s3_put_url(
+        &provider,
+        &key,
+        content_type,
+        size_bytes,
+        DIRECT_UPLOAD_EXPIRES_SECONDS,
+    )
+    .await?;
+    Ok(DirectUploadIntent {
+        provider: provider_name,
+        key,
+        upload_url,
+        expires_seconds: DIRECT_UPLOAD_EXPIRES_SECONDS,
+    })
+}
+
+pub async fn download_direct_upload(
+    state: &AppState,
+    provider_name: &str,
+    object_key: &str,
+    expected_size_bytes: u64,
+) -> AppResult<DownloadedStorageObject> {
+    if expected_size_bytes == 0 || expected_size_bytes > MAX_MEDIA_SIZE_BYTES as u64 {
+        return Err(AppError::Unprocessable(
+            "Invalid direct upload size".to_string(),
+        ));
+    }
+    let normalized_key = sanitize_relative_path(object_key)
+        .filter(|key| key.starts_with("direct-upload/"))
+        .ok_or_else(|| AppError::Unprocessable("Invalid direct upload key".to_string()))?;
+    let config = load_storage_config(state).await?;
+    let provider = provider_config_by_name(&config, provider_name)?;
+    download_s3_object(&provider, &normalized_key, expected_size_bytes).await
+}
+
+async fn reencode_image(source_path: &Path, extension: &str) -> AppResult<SanitizedImageFile> {
+    let source_path = source_path.to_path_buf();
+    let extension = extension.to_string();
+    tokio::task::spawn_blocking(move || {
+        let format = match extension.as_str() {
+            "jpg" => image::ImageFormat::Jpeg,
+            "png" => image::ImageFormat::Png,
+            "webp" => image::ImageFormat::WebP,
+            "gif" => image::ImageFormat::Gif,
+            "bmp" => image::ImageFormat::Bmp,
+            "avif" => image::ImageFormat::Avif,
+            _ => {
+                return Err(AppError::Unprocessable(
+                    "Unsupported image format".to_string(),
+                ));
+            }
+        };
+        let reader = image::ImageReader::open(&source_path)
+            .map_err(|error| AppError::Unprocessable(format!("Failed to open image: {error}")))?
+            .with_guessed_format()
+            .map_err(|error| {
+                AppError::Unprocessable(format!("Failed to identify image format: {error}"))
+            })?;
+        let (width, height) = reader.into_dimensions().map_err(|error| {
+            AppError::Unprocessable(format!("Failed to read image dimensions: {error}"))
+        })?;
+        let pixels = u64::from(width).saturating_mul(u64::from(height));
+        if width == 0 || height == 0 || pixels > MAX_IMAGE_PIXELS {
+            return Err(AppError::Unprocessable(format!(
+                "Image dimensions exceed the {MAX_IMAGE_PIXELS} pixel limit"
+            )));
+        }
+
+        let image = image::ImageReader::open(&source_path)
+            .map_err(|error| AppError::Unprocessable(format!("Failed to reopen image: {error}")))?
+            .with_guessed_format()
+            .map_err(|error| {
+                AppError::Unprocessable(format!("Failed to identify image format: {error}"))
+            })?
+            .decode()
+            .map_err(|error| {
+                AppError::Unprocessable(format!("Failed to decode complete image: {error}"))
+            })?;
+        let path = std::env::temp_dir().join(format!(
+            "nehex-sanitized-image-{}.{}",
+            uuid::Uuid::new_v4(),
+            extension
+        ));
+        if let Err(error) = image.save_with_format(&path, format) {
+            let _ = std::fs::remove_file(&path);
+            return Err(AppError::Unprocessable(format!(
+                "Failed to sanitize image: {error}"
+            )));
+        }
+        Ok(SanitizedImageFile { path })
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("Image sanitizer task failed: {error}")))?
 }
 
 pub async fn resolve_local_file(state: &AppState, file_path: &str) -> AppResult<Option<PathBuf>> {
@@ -196,21 +451,34 @@ pub async fn resolve_local_file(state: &AppState, file_path: &str) -> AppResult<
         return Ok(None);
     };
 
+    let root = match tokio::fs::canonicalize(&root).await {
+        Ok(path) => path,
+        Err(_) => return Ok(None),
+    };
     let target = root.join(relative);
+    let target = match tokio::fs::canonicalize(&target).await {
+        Ok(path) => path,
+        Err(_) => return Ok(None),
+    };
     if !is_path_within_root(&target, &root) {
         return Ok(None);
     }
-    let metadata = tokio::fs::metadata(&target).await;
-    if let Ok(metadata) = metadata {
-        if metadata.is_file() {
-            return Ok(Some(target));
-        }
+    let metadata = tokio::fs::symlink_metadata(&target).await;
+    if let Ok(metadata) = metadata
+        && metadata.is_file()
+        && !metadata.file_type().is_symlink()
+    {
+        return Ok(Some(target));
     }
 
     Ok(None)
 }
 
-pub async fn resolve_object_access_url(state: &AppState, object_key: &str) -> AppResult<String> {
+pub async fn resolve_object_access_url(
+    state: &AppState,
+    provider_name: &str,
+    object_key: &str,
+) -> AppResult<String> {
     let normalized_key = sanitize_relative_path(object_key)
         .ok_or_else(|| AppError::not_found("Storage object not found"))?;
     let config = load_storage_config(state).await?;
@@ -218,72 +486,68 @@ pub async fn resolve_object_access_url(state: &AppState, object_key: &str) -> Ap
         return Err(AppError::not_found("Storage object not found"));
     }
 
-    match config.provider {
-        StorageProvider::Hi168S3 => {
-            presign_hi168_s3_get_url(
-                &config,
-                &normalized_key,
-                DEFAULT_HI168_SIGNED_URL_EXPIRES_SECONDS,
-            )
-            .await
-        }
-        StorageProvider::Local => Ok(build_local_public_url(
-            &config.public_base_url,
-            &normalized_key,
-        )),
-        StorageProvider::R2 | StorageProvider::S3 | StorageProvider::AliyunOss => Err(
-            AppError::not_found("Storage object route only supports hi168_s3 provider"),
-        ),
+    let provider = provider_config_by_name(&config, provider_name)?;
+    presign_s3_get_url(
+        &provider,
+        &normalized_key,
+        DEFAULT_HI168_SIGNED_URL_EXPIRES_SECONDS,
+    )
+    .await
+}
+
+pub async fn delete_uploaded_object(
+    state: &AppState,
+    provider_name: &str,
+    object_key: &str,
+) -> AppResult<()> {
+    let normalized_key = sanitize_relative_path(object_key)
+        .ok_or_else(|| AppError::Unprocessable("Invalid storage object key".to_string()))?;
+    let config = load_storage_config(state).await?;
+    if provider_name.eq_ignore_ascii_case("local") {
+        return delete_local_object(state, &config, Path::new(&normalized_key)).await;
     }
+    let provider = provider_config_by_name(&config, provider_name)?;
+    delete_s3_compatible_object(&provider, &normalized_key).await
 }
 
 pub fn build_object_proxy_path(object_key: &str) -> String {
     build_object_proxy_url("", object_key)
 }
 
-async fn upload_local_to_filesystem(
+async fn upload_local_path_to_filesystem(
     state: &AppState,
     config: &StorageConfig,
     key: &str,
-    content: &[u8],
+    source_path: &Path,
 ) -> AppResult<String> {
     let root = resolve_local_root(state, &config.local_root);
     tokio::fs::create_dir_all(&root)
         .await
         .map_err(|error| AppError::internal(format!("Failed to create storage root: {error}")))?;
-
     let relative_path = sanitize_relative_path(key)
         .ok_or_else(|| AppError::internal("Failed to normalize upload path".to_string()))?;
     let target = root.join(&relative_path);
-
     if !is_path_within_root(&target, &root) {
         return Err(AppError::internal(
             "Resolved upload path escapes storage root".to_string(),
         ));
     }
-
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|error| {
             AppError::internal(format!("Failed to create upload parent: {error}"))
         })?;
     }
-    tokio::fs::write(&target, content)
+    tokio::fs::copy(source_path, &target)
         .await
         .map_err(|error| AppError::internal(format!("Failed to save upload file: {error}")))?;
-
     Ok(build_local_public_url(
         &config.public_base_url,
         &relative_path,
     ))
 }
 
-async fn upload_r2_file(
-    config: &StorageConfig,
-    object_key: &str,
-    content_type: &str,
-    content: &[u8],
-) -> AppResult<String> {
-    let provider = S3ProviderConfig {
+fn r2_provider(config: &StorageConfig) -> S3ProviderConfig {
+    S3ProviderConfig {
         provider_name: "Cloudflare R2",
         endpoint: config.r2_endpoint.clone(),
         bucket: config.r2_bucket.clone(),
@@ -294,109 +558,26 @@ async fn upload_r2_file(
         } else {
             config.r2_region.clone()
         },
-        default_virtual_hosted_url: false,
-        public_base_url: config.public_base_url.clone(),
-    };
-
-    upload_s3_compatible_file(&provider, object_key, content_type, content, true, false).await
+    }
 }
 
-async fn upload_s3_file(
-    config: &StorageConfig,
-    object_key: &str,
-    content_type: &str,
-    content: &[u8],
-) -> AppResult<String> {
-    let provider = S3ProviderConfig {
+fn s3_provider(config: &StorageConfig) -> S3ProviderConfig {
+    S3ProviderConfig {
         provider_name: "S3 object storage",
         endpoint: config.s3_endpoint.clone(),
         bucket: config.s3_bucket.clone(),
         access_key_id: config.s3_access_key_id.clone(),
         secret_access_key: config.s3_secret_access_key.clone(),
         region: config.s3_region.clone(),
-        default_virtual_hosted_url: false,
-        public_base_url: config.public_base_url.clone(),
-    };
-
-    upload_s3_compatible_file(&provider, object_key, content_type, content, true, true).await
+    }
 }
 
-async fn upload_hi168_s3_file(
-    config: &StorageConfig,
-    object_key: &str,
-    content_type: &str,
-    content: &[u8],
-) -> AppResult<String> {
-    let mut regions = Vec::<String>::new();
-    let first = config.hi168_s3_region.trim().to_string();
-    if !first.is_empty() && !first.eq_ignore_ascii_case("auto") {
-        regions.push(first);
-    }
-    if !regions
-        .iter()
-        .any(|region| region.eq_ignore_ascii_case("us-east-1"))
-    {
-        regions.push("us-east-1".to_string());
-    }
-
-    let mut last_error = String::new();
-    for region in regions {
-        let provider = S3ProviderConfig {
-            provider_name: "HI168 S3",
-            endpoint: config.hi168_s3_endpoint.clone(),
-            bucket: config.hi168_s3_bucket.clone(),
-            access_key_id: config.hi168_s3_access_key_id.clone(),
-            secret_access_key: config.hi168_s3_secret_access_key.clone(),
-            region,
-            default_virtual_hosted_url: false,
-            public_base_url: config.public_base_url.clone(),
-        };
-
-        match upload_s3_compatible_file(&provider, object_key, content_type, content, false, true)
-            .await
-        {
-            Ok(_) => return Ok(build_object_proxy_url(&config.public_base_url, object_key)),
-            Err(error) => last_error = error.to_string(),
-        }
-    }
-
-    Err(AppError::Unprocessable(if last_error.is_empty() {
-        "HI168 S3 upload failed".to_string()
-    } else {
-        format!("HI168 S3 upload failed: {last_error}")
-    }))
-}
-
-async fn presign_hi168_s3_get_url(
-    config: &StorageConfig,
+async fn presign_s3_get_url(
+    provider: &S3ProviderConfig,
     object_key: &str,
     expires_seconds: u64,
 ) -> AppResult<String> {
-    let mut regions = Vec::<String>::new();
-    let first = config.hi168_s3_region.trim().to_string();
-    if !first.is_empty() && !first.eq_ignore_ascii_case("auto") {
-        regions.push(first);
-    }
-    if !regions
-        .iter()
-        .any(|region| region.eq_ignore_ascii_case("us-east-1"))
-    {
-        regions.push("us-east-1".to_string());
-    }
-    if regions.is_empty() {
-        regions.push("us-east-1".to_string());
-    }
-
-    let provider = S3ProviderConfig {
-        provider_name: "HI168 S3",
-        endpoint: config.hi168_s3_endpoint.clone(),
-        bucket: config.hi168_s3_bucket.clone(),
-        access_key_id: config.hi168_s3_access_key_id.clone(),
-        secret_access_key: config.hi168_s3_secret_access_key.clone(),
-        region: regions[0].clone(),
-        default_virtual_hosted_url: false,
-        public_base_url: config.public_base_url.clone(),
-    };
+    validate_s3_provider(provider)?;
 
     let credentials = Credentials::new(
         provider.access_key_id.clone(),
@@ -420,7 +601,7 @@ async fn presign_hi168_s3_get_url(
 
             let presign_config = PresigningConfig::expires_in(Duration::from_secs(expires_seconds))
                 .map_err(|error| {
-                    AppError::internal(format!("Failed to build HI168 presign config: {error}"))
+                    AppError::internal(format!("Failed to build object presign config: {error}"))
                 })?;
 
             match client
@@ -441,40 +622,159 @@ async fn presign_hi168_s3_get_url(
     }
 
     Err(AppError::Unprocessable(if last_error.is_empty() {
-        "Failed to presign HI168 object url".to_string()
+        format!("Failed to presign {} object url", provider.provider_name)
     } else {
-        format!("Failed to presign HI168 object url: {last_error}")
+        format!(
+            "Failed to presign {} object url: {last_error}",
+            provider.provider_name
+        )
     }))
 }
 
-async fn upload_aliyun_oss_file(
-    config: &StorageConfig,
+async fn presign_s3_put_url(
+    provider: &S3ProviderConfig,
     object_key: &str,
     content_type: &str,
-    content: &[u8],
+    size_bytes: u64,
+    expires_seconds: u64,
 ) -> AppResult<String> {
-    let provider = S3ProviderConfig {
+    validate_s3_provider(provider)?;
+    let credentials = Credentials::new(
+        provider.access_key_id.clone(),
+        provider.secret_access_key.clone(),
+        None,
+        None,
+        "object-storage",
+    );
+    let mut last_error = String::new();
+    for region_text in build_region_candidates(&provider.region, &provider.endpoint, true) {
+        for force_path_style in [true, false] {
+            let conf = aws_sdk_s3::config::Builder::new()
+                .region(Region::new(region_text.clone()))
+                .credentials_provider(credentials.clone())
+                .endpoint_url(provider.endpoint.clone())
+                .force_path_style(force_path_style)
+                .build();
+            let client = S3Client::from_conf(conf);
+            let presign_config = PresigningConfig::expires_in(Duration::from_secs(expires_seconds))
+                .map_err(|error| {
+                    AppError::internal(format!("Failed to build upload presign config: {error}"))
+                })?;
+            match client
+                .put_object()
+                .bucket(provider.bucket.clone())
+                .key(object_key.to_string())
+                .content_type(content_type.to_string())
+                .content_length(size_bytes.min(i64::MAX as u64) as i64)
+                .presigned(presign_config)
+                .await
+            {
+                Ok(request) => return Ok(request.uri().to_string()),
+                Err(error) => {
+                    last_error = format!(
+                        "region={region_text}, path_style={force_path_style}, error={error}"
+                    );
+                }
+            }
+        }
+    }
+    Err(AppError::Unprocessable(format!(
+        "Failed to presign {} direct upload: {last_error}",
+        provider.provider_name
+    )))
+}
+
+fn aliyun_provider(config: &StorageConfig) -> S3ProviderConfig {
+    S3ProviderConfig {
         provider_name: "Aliyun OSS",
         endpoint: config.aliyun_oss_endpoint.clone(),
         bucket: config.aliyun_oss_bucket.clone(),
         access_key_id: config.aliyun_oss_access_key_id.clone(),
         secret_access_key: config.aliyun_oss_secret_access_key.clone(),
         region: config.aliyun_oss_region.clone(),
-        default_virtual_hosted_url: true,
-        public_base_url: config.public_base_url.clone(),
-    };
-
-    upload_s3_compatible_file(&provider, object_key, content_type, content, true, true).await
+    }
 }
 
-async fn upload_s3_compatible_file(
+fn hi168_provider(config: &StorageConfig) -> S3ProviderConfig {
+    S3ProviderConfig {
+        provider_name: "HI168 S3",
+        endpoint: config.hi168_s3_endpoint.clone(),
+        bucket: config.hi168_s3_bucket.clone(),
+        access_key_id: config.hi168_s3_access_key_id.clone(),
+        secret_access_key: config.hi168_s3_secret_access_key.clone(),
+        region: config.hi168_s3_region.clone(),
+    }
+}
+
+async fn upload_s3_compatible_path(
     provider: &S3ProviderConfig,
     object_key: &str,
     content_type: &str,
-    content: &[u8],
+    source_path: &Path,
     allow_virtual_host_retry: bool,
     include_us_east_fallback: bool,
-) -> AppResult<String> {
+) -> AppResult<()> {
+    validate_s3_provider(provider)?;
+    let region_candidates = build_region_candidates(
+        &provider.region,
+        &provider.endpoint,
+        include_us_east_fallback,
+    );
+    let credentials = Credentials::new(
+        provider.access_key_id.clone(),
+        provider.secret_access_key.clone(),
+        None,
+        None,
+        "object-storage",
+    );
+    let attempts = if allow_virtual_host_retry {
+        vec![true, false]
+    } else {
+        vec![true]
+    };
+    let mut last_error = String::new();
+    for region_text in region_candidates {
+        for force_path_style in attempts.iter().copied() {
+            let body = ByteStream::from_path(source_path).await.map_err(|error| {
+                AppError::internal(format!("Failed to stream upload temp file: {error}"))
+            })?;
+            let conf = aws_sdk_s3::config::Builder::new()
+                .region(Region::new(region_text.clone()))
+                .credentials_provider(credentials.clone())
+                .endpoint_url(provider.endpoint.clone())
+                .force_path_style(force_path_style)
+                .build();
+            let client = S3Client::from_conf(conf);
+            let mut request = client
+                .put_object()
+                .bucket(provider.bucket.clone())
+                .key(object_key.to_string())
+                .body(body);
+            if !content_type.trim().is_empty() {
+                request = request.content_type(content_type.trim().to_string());
+            }
+            match request.send().await {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    last_error = format!(
+                        "region={region_text}, path_style={force_path_style}, error={error}"
+                    );
+                }
+            }
+        }
+    }
+    Err(AppError::Unprocessable(format!(
+        "{} upload failed: {}",
+        provider.provider_name,
+        if last_error.is_empty() {
+            "unknown error"
+        } else {
+            &last_error
+        }
+    )))
+}
+
+fn validate_s3_provider(provider: &S3ProviderConfig) -> AppResult<()> {
     if provider.endpoint.trim().is_empty()
         || provider.bucket.trim().is_empty()
         || provider.access_key_id.trim().is_empty()
@@ -485,13 +785,40 @@ async fn upload_s3_compatible_file(
             provider.provider_name
         )));
     }
+    Ok(())
+}
 
-    let region_candidates = build_region_candidates(
-        &provider.region,
-        &provider.endpoint,
-        include_us_east_fallback,
-    );
+fn provider_config_by_name(
+    config: &StorageConfig,
+    provider_name: &str,
+) -> AppResult<S3ProviderConfig> {
+    match provider_name.trim().to_ascii_lowercase().as_str() {
+        "r2" => Ok(r2_provider(config)),
+        "s3" => Ok(s3_provider(config)),
+        "aliyun_oss" | "oss" => Ok(aliyun_provider(config)),
+        "hi168_s3" => Ok(hi168_provider(config)),
+        _ => Err(AppError::not_found("Storage object provider not found")),
+    }
+}
 
+fn active_external_provider(config: &StorageConfig) -> AppResult<(String, S3ProviderConfig)> {
+    match config.provider {
+        StorageProvider::R2 => Ok(("r2".to_string(), r2_provider(config))),
+        StorageProvider::S3 => Ok(("s3".to_string(), s3_provider(config))),
+        StorageProvider::AliyunOss => Ok(("aliyun_oss".to_string(), aliyun_provider(config))),
+        StorageProvider::Hi168S3 => Ok(("hi168_s3".to_string(), hi168_provider(config))),
+        StorageProvider::Local => Err(AppError::Unprocessable(
+            "Direct upload requires an external object storage provider".to_string(),
+        )),
+    }
+}
+
+async fn download_s3_object(
+    provider: &S3ProviderConfig,
+    object_key: &str,
+    expected_size_bytes: u64,
+) -> AppResult<DownloadedStorageObject> {
+    validate_s3_provider(provider)?;
     let credentials = Credentials::new(
         provider.access_key_id.clone(),
         provider.secret_access_key.clone(),
@@ -499,15 +826,9 @@ async fn upload_s3_compatible_file(
         None,
         "object-storage",
     );
-
-    let mut attempts = vec![true, false];
-    if !allow_virtual_host_retry {
-        attempts = vec![true];
-    }
-
     let mut last_error = String::new();
-    for region_text in region_candidates {
-        for force_path_style in attempts.iter().copied() {
+    for region_text in build_region_candidates(&provider.region, &provider.endpoint, true) {
+        for force_path_style in [true, false] {
             let conf = aws_sdk_s3::config::Builder::new()
                 .region(Region::new(region_text.clone()))
                 .credentials_provider(credentials.clone())
@@ -515,49 +836,165 @@ async fn upload_s3_compatible_file(
                 .force_path_style(force_path_style)
                 .build();
             let client = S3Client::from_conf(conf);
-
-            let mut request = client
-                .put_object()
+            let response = match client
+                .get_object()
                 .bucket(provider.bucket.clone())
                 .key(object_key.to_string())
-                .body(ByteStream::from(content.to_vec()));
-
-            let normalized_content_type = content_type.trim();
-            if !normalized_content_type.is_empty() {
-                request = request.content_type(normalized_content_type.to_string());
-            }
-
-            match request.send().await {
-                Ok(_) => {
-                    if !provider.public_base_url.trim().is_empty() {
-                        return Ok(join_public_url(&provider.public_base_url, object_key));
-                    }
-                    return Ok(build_s3_default_public_url(
-                        &provider.endpoint,
-                        &provider.bucket,
-                        object_key,
-                        provider.default_virtual_hosted_url && !force_path_style,
-                    ));
-                }
+                .send()
+                .await
+            {
+                Ok(response) => response,
                 Err(error) => {
                     last_error = format!(
-                        "region={region_text}, path_style={force_path_style}, error={}",
-                        error
+                        "region={region_text}, path_style={force_path_style}, error={error}"
+                    );
+                    continue;
+                }
+            };
+            let declared_length = response.content_length.unwrap_or_default().max(0) as u64;
+            if declared_length != expected_size_bytes {
+                return Err(AppError::Unprocessable(
+                    "Direct upload object size does not match the signed request".to_string(),
+                ));
+            }
+            let content_type = response
+                .content_type
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let path =
+                std::env::temp_dir().join(format!("nehex-direct-upload-{}", uuid::Uuid::new_v4()));
+            let mut output = tokio::fs::File::create(&path).await.map_err(|error| {
+                AppError::internal(format!("Failed to create direct upload temp file: {error}"))
+            })?;
+            let mut body = response.body.into_async_read();
+            let mut buffer = vec![0_u8; 64 * 1024];
+            let mut received = 0_u64;
+            loop {
+                let count = body.read(&mut buffer).await.map_err(|error| {
+                    AppError::Unprocessable(format!("Failed to read direct upload object: {error}"))
+                })?;
+                if count == 0 {
+                    break;
+                }
+                received = received.saturating_add(count as u64);
+                if received > expected_size_bytes {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    return Err(AppError::Unprocessable(
+                        "Direct upload object exceeded the signed size".to_string(),
+                    ));
+                }
+                output.write_all(&buffer[..count]).await.map_err(|error| {
+                    AppError::internal(format!("Failed to write direct upload temp file: {error}"))
+                })?;
+            }
+            output.flush().await.map_err(|error| {
+                AppError::internal(format!("Failed to flush direct upload temp file: {error}"))
+            })?;
+            if received != expected_size_bytes {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(AppError::Unprocessable(
+                    "Direct upload object was incomplete".to_string(),
+                ));
+            }
+            return Ok(DownloadedStorageObject {
+                path,
+                size_bytes: received,
+                content_type,
+            });
+        }
+    }
+    Err(AppError::Unprocessable(format!(
+        "Failed to download {} direct upload: {last_error}",
+        provider.provider_name
+    )))
+}
+
+async fn delete_s3_compatible_object(
+    provider: &S3ProviderConfig,
+    object_key: &str,
+) -> AppResult<()> {
+    validate_s3_provider(provider)?;
+    let credentials = Credentials::new(
+        provider.access_key_id.clone(),
+        provider.secret_access_key.clone(),
+        None,
+        None,
+        "object-storage",
+    );
+    let mut last_error = String::new();
+    for region_text in build_region_candidates(&provider.region, &provider.endpoint, true) {
+        for force_path_style in [true, false] {
+            let conf = aws_sdk_s3::config::Builder::new()
+                .region(Region::new(region_text.clone()))
+                .credentials_provider(credentials.clone())
+                .endpoint_url(provider.endpoint.clone())
+                .force_path_style(force_path_style)
+                .build();
+            let client = S3Client::from_conf(conf);
+            match client
+                .delete_object()
+                .bucket(provider.bucket.clone())
+                .key(object_key.to_string())
+                .send()
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    last_error = format!(
+                        "region={region_text}, path_style={force_path_style}, error={error}"
                     );
                 }
             }
         }
     }
-
     Err(AppError::Unprocessable(format!(
-        "{} upload failed: {}",
-        provider.provider_name,
-        if last_error.is_empty() {
-            "unknown error"
-        } else {
-            &last_error
-        }
+        "{} delete failed: {last_error}",
+        provider.provider_name
     )))
+}
+
+async fn delete_local_object(
+    state: &AppState,
+    config: &StorageConfig,
+    object_key: &Path,
+) -> AppResult<()> {
+    let root = resolve_local_root(state, &config.local_root);
+    let canonical_root = match tokio::fs::canonicalize(&root).await {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(AppError::internal(format!(
+                "Failed to resolve storage root: {error}"
+            )));
+        }
+    };
+    let target = canonical_root.join(object_key);
+    let canonical_target = match tokio::fs::canonicalize(&target).await {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(AppError::internal(format!(
+                "Failed to resolve storage object: {error}"
+            )));
+        }
+    };
+    if !is_path_within_root(&canonical_target, &canonical_root) {
+        return Err(AppError::Unprocessable(
+            "Storage object escapes configured root".to_string(),
+        ));
+    }
+    let metadata = tokio::fs::symlink_metadata(&canonical_target)
+        .await
+        .map_err(|error| {
+            AppError::internal(format!("Failed to inspect storage object: {error}"))
+        })?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(AppError::Unprocessable(
+            "Storage object is not a regular file".to_string(),
+        ));
+    }
+    tokio::fs::remove_file(canonical_target)
+        .await
+        .map_err(|error| AppError::internal(format!("Failed to delete storage object: {error}")))
 }
 
 fn build_region_candidates(
@@ -593,33 +1030,6 @@ fn build_region_candidates(
         deduped.push(value);
     }
     deduped
-}
-
-fn build_s3_default_public_url(
-    endpoint: &str,
-    bucket: &str,
-    object_key: &str,
-    virtual_hosted: bool,
-) -> String {
-    if let Ok(url) = Url::parse(endpoint) {
-        let scheme = url.scheme();
-        let host = url.host_str().unwrap_or_default();
-        let port = url
-            .port()
-            .map(|value| format!(":{value}"))
-            .unwrap_or_default();
-        if !host.is_empty() {
-            if virtual_hosted {
-                return join_public_url(&format!("{scheme}://{bucket}.{host}{port}"), object_key);
-            }
-            return join_public_url(&format!("{scheme}://{host}{port}/{bucket}"), object_key);
-        }
-    }
-
-    join_public_url(
-        &format!("{}/{}", endpoint.trim_end_matches('/'), bucket),
-        object_key,
-    )
 }
 
 fn infer_region_from_endpoint(endpoint: &str, fallback: &str) -> String {
@@ -672,195 +1082,113 @@ fn resolve_local_root(state: &AppState, local_root: &str) -> PathBuf {
 }
 
 async fn load_storage_config(state: &AppState) -> AppResult<StorageConfig> {
-    let rows = sqlx::query(
-        "SELECT setting_key, setting_content FROM settings WHERE setting_key = ANY($1)",
+    let settings = settings_repository::load(
+        &state.db_pool,
+        &[
+            keys::OBJECT_STORAGE_PROVIDER,
+            keys::OBJECT_STORAGE_ENABLED,
+            keys::OBJECT_STORAGE_PUBLIC_BASE_URL,
+            keys::OBJECT_STORAGE_LOCAL_ROOT,
+            keys::OBJECT_STORAGE_LOCAL_PATH_RULE,
+            keys::OBJECT_STORAGE_R2_ENDPOINT,
+            keys::OBJECT_STORAGE_R2_BUCKET,
+            keys::OBJECT_STORAGE_R2_ACCESS_KEY_ID,
+            keys::OBJECT_STORAGE_R2_SECRET_ACCESS_KEY,
+            keys::OBJECT_STORAGE_R2_REGION,
+            keys::OBJECT_STORAGE_S3_ENDPOINT,
+            keys::OBJECT_STORAGE_S3_BUCKET,
+            keys::OBJECT_STORAGE_S3_ACCESS_KEY_ID,
+            keys::OBJECT_STORAGE_S3_SECRET_ACCESS_KEY,
+            keys::OBJECT_STORAGE_S3_REGION,
+            keys::OBJECT_STORAGE_HI168_S3_ENDPOINT,
+            keys::OBJECT_STORAGE_HI168_S3_BUCKET,
+            keys::OBJECT_STORAGE_HI168_S3_ACCESS_KEY_ID,
+            keys::OBJECT_STORAGE_HI168_S3_SECRET_ACCESS_KEY,
+            keys::OBJECT_STORAGE_HI168_S3_REGION,
+            keys::OBJECT_STORAGE_ALIYUN_OSS_ENDPOINT,
+            keys::OBJECT_STORAGE_ALIYUN_OSS_BUCKET,
+            keys::OBJECT_STORAGE_ALIYUN_OSS_ACCESS_KEY_ID,
+            keys::OBJECT_STORAGE_ALIYUN_OSS_SECRET_ACCESS_KEY,
+            keys::OBJECT_STORAGE_ALIYUN_OSS_REGION,
+            keys::LEGACY_OBJECT_STORAGE_OSS_ENDPOINT,
+            keys::LEGACY_OBJECT_STORAGE_OSS_BUCKET,
+            keys::LEGACY_OBJECT_STORAGE_OSS_ACCESS_KEY_ID,
+            keys::LEGACY_OBJECT_STORAGE_OSS_SECRET_ACCESS_KEY,
+        ],
     )
-    .bind(vec![
-        STORAGE_PROVIDER_KEY,
-        STORAGE_ENABLED_KEY,
-        STORAGE_PUBLIC_BASE_URL_KEY,
-        STORAGE_LOCAL_ROOT_KEY,
-        STORAGE_LOCAL_PATH_RULE_KEY,
-        STORAGE_R2_ENDPOINT_KEY,
-        STORAGE_R2_BUCKET_KEY,
-        STORAGE_R2_ACCESS_KEY_ID_KEY,
-        STORAGE_R2_SECRET_ACCESS_KEY_KEY,
-        STORAGE_R2_REGION_KEY,
-        STORAGE_S3_ENDPOINT_KEY,
-        STORAGE_S3_BUCKET_KEY,
-        STORAGE_S3_ACCESS_KEY_ID_KEY,
-        STORAGE_S3_SECRET_ACCESS_KEY_KEY,
-        STORAGE_S3_REGION_KEY,
-        STORAGE_HI168_S3_ENDPOINT_KEY,
-        STORAGE_HI168_S3_BUCKET_KEY,
-        STORAGE_HI168_S3_ACCESS_KEY_ID_KEY,
-        STORAGE_HI168_S3_SECRET_ACCESS_KEY_KEY,
-        STORAGE_HI168_S3_REGION_KEY,
-        STORAGE_ALIYUN_OSS_ENDPOINT_KEY,
-        STORAGE_ALIYUN_OSS_BUCKET_KEY,
-        STORAGE_ALIYUN_OSS_ACCESS_KEY_ID_KEY,
-        STORAGE_ALIYUN_OSS_SECRET_ACCESS_KEY_KEY,
-        STORAGE_ALIYUN_OSS_REGION_KEY,
-        LEGACY_STORAGE_OSS_ENDPOINT_KEY,
-        LEGACY_STORAGE_OSS_BUCKET_KEY,
-        LEGACY_STORAGE_OSS_ACCESS_KEY_ID_KEY,
-        LEGACY_STORAGE_OSS_SECRET_ACCESS_KEY_KEY,
-    ])
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|error| AppError::internal(format!("Failed to load storage settings: {error}")))?;
+    .await?;
 
-    let mut setting_map = HashMap::<String, String>::new();
-    for row in rows {
-        let key = row.try_get::<String, _>("setting_key").unwrap_or_default();
-        let value = row
-            .try_get::<Option<String>, _>("setting_content")
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        setting_map.insert(key, value);
-    }
+    let provider_value = settings.optional_string(keys::OBJECT_STORAGE_PROVIDER);
+    let provider = normalize_provider(provider_value.as_deref());
+    let enabled = settings.boolean(keys::OBJECT_STORAGE_ENABLED, true);
 
-    let provider = normalize_provider(setting_map.get(STORAGE_PROVIDER_KEY).map(|v| v.as_str()));
-    let enabled = parse_boolean(
-        setting_map.get(STORAGE_ENABLED_KEY).map(|v| v.as_str()),
-        true,
-    );
-
-    let hi168_endpoint_raw = setting_map
-        .get(STORAGE_HI168_S3_ENDPOINT_KEY)
-        .map(|value| value.as_str())
-        .unwrap_or("");
+    let hi168_endpoint_raw = settings.string(keys::OBJECT_STORAGE_HI168_S3_ENDPOINT, "");
     let (hi168_s3_endpoint, hi168_bucket_from_endpoint) =
-        normalize_endpoint_with_bucket_fallback(hi168_endpoint_raw);
-    let hi168_s3_bucket = normalize_text(
-        setting_map
-            .get(STORAGE_HI168_S3_BUCKET_KEY)
-            .map(|value| value.as_str()),
-    )
-    .or(hi168_bucket_from_endpoint)
-    .unwrap_or_default();
+        normalize_endpoint_with_bucket_fallback(&hi168_endpoint_raw);
+    let hi168_s3_bucket = settings
+        .optional_string(keys::OBJECT_STORAGE_HI168_S3_BUCKET)
+        .or(hi168_bucket_from_endpoint)
+        .unwrap_or_default();
 
     Ok(StorageConfig {
         provider,
         enabled,
         public_base_url: normalize_base_url(
-            setting_map
-                .get(STORAGE_PUBLIC_BASE_URL_KEY)
-                .map(|v| v.as_str())
-                .unwrap_or(""),
+            &settings.string(keys::OBJECT_STORAGE_PUBLIC_BASE_URL, ""),
         ),
-        local_root: normalize_text(setting_map.get(STORAGE_LOCAL_ROOT_KEY).map(|v| v.as_str()))
-            .unwrap_or_else(|| DEFAULT_LOCAL_ROOT.to_string()),
-        local_path_rule: normalize_text(
-            setting_map
-                .get(STORAGE_LOCAL_PATH_RULE_KEY)
-                .map(|v| v.as_str()),
-        )
-        .unwrap_or_else(|| DEFAULT_LOCAL_PATH_RULE.to_string()),
-        r2_endpoint: normalize_endpoint(
-            setting_map
-                .get(STORAGE_R2_ENDPOINT_KEY)
-                .map(|v| v.as_str())
-                .unwrap_or(""),
+        local_root: settings.string(keys::OBJECT_STORAGE_LOCAL_ROOT, DEFAULT_LOCAL_ROOT),
+        local_path_rule: settings.string(
+            keys::OBJECT_STORAGE_LOCAL_PATH_RULE,
+            DEFAULT_LOCAL_PATH_RULE,
         ),
-        r2_bucket: normalize_text(setting_map.get(STORAGE_R2_BUCKET_KEY).map(|v| v.as_str()))
-            .unwrap_or_default(),
-        r2_access_key_id: normalize_text(
-            setting_map
-                .get(STORAGE_R2_ACCESS_KEY_ID_KEY)
-                .map(|v| v.as_str()),
-        )
-        .unwrap_or_default(),
-        r2_secret_access_key: normalize_text(
-            setting_map
-                .get(STORAGE_R2_SECRET_ACCESS_KEY_KEY)
-                .map(|v| v.as_str()),
-        )
-        .unwrap_or_default(),
-        r2_region: normalize_text(setting_map.get(STORAGE_R2_REGION_KEY).map(|v| v.as_str()))
-            .unwrap_or_else(|| "auto".to_string()),
+        r2_endpoint: normalize_endpoint(&settings.string(keys::OBJECT_STORAGE_R2_ENDPOINT, "")),
+        r2_bucket: settings.string(keys::OBJECT_STORAGE_R2_BUCKET, ""),
+        r2_access_key_id: settings.string(keys::OBJECT_STORAGE_R2_ACCESS_KEY_ID, ""),
+        r2_secret_access_key: settings.string(keys::OBJECT_STORAGE_R2_SECRET_ACCESS_KEY, ""),
+        r2_region: settings.string(keys::OBJECT_STORAGE_R2_REGION, "auto"),
         s3_endpoint: normalize_endpoint(
             read_setting_with_fallback(
-                &setting_map,
-                STORAGE_S3_ENDPOINT_KEY,
-                &[LEGACY_STORAGE_OSS_ENDPOINT_KEY],
+                &settings,
+                keys::OBJECT_STORAGE_S3_ENDPOINT,
+                &[keys::LEGACY_OBJECT_STORAGE_OSS_ENDPOINT],
             )
             .as_deref()
             .unwrap_or(""),
         ),
         s3_bucket: read_setting_with_fallback(
-            &setting_map,
-            STORAGE_S3_BUCKET_KEY,
-            &[LEGACY_STORAGE_OSS_BUCKET_KEY],
+            &settings,
+            keys::OBJECT_STORAGE_S3_BUCKET,
+            &[keys::LEGACY_OBJECT_STORAGE_OSS_BUCKET],
         )
         .unwrap_or_default(),
         s3_access_key_id: read_setting_with_fallback(
-            &setting_map,
-            STORAGE_S3_ACCESS_KEY_ID_KEY,
-            &[LEGACY_STORAGE_OSS_ACCESS_KEY_ID_KEY],
+            &settings,
+            keys::OBJECT_STORAGE_S3_ACCESS_KEY_ID,
+            &[keys::LEGACY_OBJECT_STORAGE_OSS_ACCESS_KEY_ID],
         )
         .unwrap_or_default(),
         s3_secret_access_key: read_setting_with_fallback(
-            &setting_map,
-            STORAGE_S3_SECRET_ACCESS_KEY_KEY,
-            &[LEGACY_STORAGE_OSS_SECRET_ACCESS_KEY_KEY],
+            &settings,
+            keys::OBJECT_STORAGE_S3_SECRET_ACCESS_KEY,
+            &[keys::LEGACY_OBJECT_STORAGE_OSS_SECRET_ACCESS_KEY],
         )
         .unwrap_or_default(),
-        s3_region: normalize_text(setting_map.get(STORAGE_S3_REGION_KEY).map(|v| v.as_str()))
-            .unwrap_or_default(),
+        s3_region: settings.string(keys::OBJECT_STORAGE_S3_REGION, ""),
         hi168_s3_endpoint,
         hi168_s3_bucket,
-        hi168_s3_access_key_id: normalize_text(
-            setting_map
-                .get(STORAGE_HI168_S3_ACCESS_KEY_ID_KEY)
-                .map(|v| v.as_str()),
-        )
-        .unwrap_or_default(),
-        hi168_s3_secret_access_key: normalize_text(
-            setting_map
-                .get(STORAGE_HI168_S3_SECRET_ACCESS_KEY_KEY)
-                .map(|v| v.as_str()),
-        )
-        .unwrap_or_default(),
-        hi168_s3_region: normalize_text(
-            setting_map
-                .get(STORAGE_HI168_S3_REGION_KEY)
-                .map(|v| v.as_str()),
-        )
-        .unwrap_or_default(),
+        hi168_s3_access_key_id: settings.string(keys::OBJECT_STORAGE_HI168_S3_ACCESS_KEY_ID, ""),
+        hi168_s3_secret_access_key: settings
+            .string(keys::OBJECT_STORAGE_HI168_S3_SECRET_ACCESS_KEY, ""),
+        hi168_s3_region: settings.string(keys::OBJECT_STORAGE_HI168_S3_REGION, ""),
         aliyun_oss_endpoint: normalize_endpoint(
-            setting_map
-                .get(STORAGE_ALIYUN_OSS_ENDPOINT_KEY)
-                .map(|v| v.as_str())
-                .unwrap_or(""),
+            &settings.string(keys::OBJECT_STORAGE_ALIYUN_OSS_ENDPOINT, ""),
         ),
-        aliyun_oss_bucket: normalize_text(
-            setting_map
-                .get(STORAGE_ALIYUN_OSS_BUCKET_KEY)
-                .map(|v| v.as_str()),
-        )
-        .unwrap_or_default(),
-        aliyun_oss_access_key_id: normalize_text(
-            setting_map
-                .get(STORAGE_ALIYUN_OSS_ACCESS_KEY_ID_KEY)
-                .map(|v| v.as_str()),
-        )
-        .unwrap_or_default(),
-        aliyun_oss_secret_access_key: normalize_text(
-            setting_map
-                .get(STORAGE_ALIYUN_OSS_SECRET_ACCESS_KEY_KEY)
-                .map(|v| v.as_str()),
-        )
-        .unwrap_or_default(),
-        aliyun_oss_region: normalize_text(
-            setting_map
-                .get(STORAGE_ALIYUN_OSS_REGION_KEY)
-                .map(|v| v.as_str()),
-        )
-        .unwrap_or_default(),
+        aliyun_oss_bucket: settings.string(keys::OBJECT_STORAGE_ALIYUN_OSS_BUCKET, ""),
+        aliyun_oss_access_key_id: settings
+            .string(keys::OBJECT_STORAGE_ALIYUN_OSS_ACCESS_KEY_ID, ""),
+        aliyun_oss_secret_access_key: settings
+            .string(keys::OBJECT_STORAGE_ALIYUN_OSS_SECRET_ACCESS_KEY, ""),
+        aliyun_oss_region: settings.string(keys::OBJECT_STORAGE_ALIYUN_OSS_REGION, ""),
     })
 }
 
@@ -873,26 +1201,6 @@ fn normalize_provider(value: Option<&str>) -> StorageProvider {
         "hi168_s3" => StorageProvider::Hi168S3,
         "oss" => StorageProvider::S3,
         _ => StorageProvider::Local,
-    }
-}
-
-fn parse_boolean(value: Option<&str>, default: bool) -> bool {
-    let Some(value) = value else {
-        return default;
-    };
-    let normalized = value.trim().to_lowercase();
-    if normalized.is_empty() {
-        return default;
-    }
-    matches!(normalized.as_str(), "1" | "true" | "yes" | "on")
-}
-
-fn normalize_text(value: Option<&str>) -> Option<String> {
-    let normalized = value.unwrap_or_default().trim().to_string();
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized)
     }
 }
 
@@ -953,82 +1261,308 @@ fn normalize_base_url(value: &str) -> String {
 }
 
 fn read_setting_with_fallback(
-    setting_map: &HashMap<String, String>,
-    primary: &str,
-    fallback_keys: &[&str],
+    settings: &SettingsSnapshot,
+    primary: SettingKey,
+    fallback_keys: &[SettingKey],
 ) -> Option<String> {
-    if let Some(value) = normalize_text(setting_map.get(primary).map(|v| v.as_str())) {
+    if let Some(value) = settings.optional_string(primary) {
         return Some(value);
     }
     for key in fallback_keys {
-        if let Some(value) = normalize_text(setting_map.get(*key).map(|v| v.as_str())) {
+        if let Some(value) = settings.optional_string(*key) {
             return Some(value);
         }
     }
     None
 }
 
-fn validate_image_file(file_name: &str, content_type: &str, content: &[u8]) -> AppResult<()> {
-    if content.is_empty() {
+#[cfg(test)]
+fn validate_image_file(
+    file_name: &str,
+    content_type: &str,
+    content: &[u8],
+) -> AppResult<ValidatedUpload> {
+    validate_image_file_with_size(file_name, content_type, content, content.len() as u64)
+}
+
+fn validate_image_file_with_size(
+    file_name: &str,
+    content_type: &str,
+    content_prefix: &[u8],
+    size_bytes: u64,
+) -> AppResult<ValidatedUpload> {
+    if size_bytes == 0 {
         return Err(AppError::Unprocessable("Upload file is empty".to_string()));
     }
-    if content.len() > MAX_IMAGE_SIZE_BYTES {
+    if size_bytes > MAX_IMAGE_SIZE_BYTES as u64 {
         return Err(AppError::Unprocessable(
             "Image size cannot exceed 20MB".to_string(),
         ));
     }
 
-    let normalized_content_type = content_type.trim().to_lowercase();
-    if normalized_content_type.starts_with("image/") {
-        return Ok(());
+    reject_active_content(file_name, content_type, content_prefix)?;
+    let Some(kind) = detect_image_kind(content_prefix) else {
+        return Err(AppError::Unprocessable(
+            "Upload content is not a supported image".to_string(),
+        ));
+    };
+
+    let normalized_content_type = normalize_content_type(content_type);
+    if normalized_content_type.starts_with("image/")
+        && normalized_content_type != kind.content_type()
+        && normalized_content_type != "application/octet-stream"
+    {
+        return Err(AppError::Unprocessable(
+            "Image content does not match content_type".to_string(),
+        ));
     }
 
-    let extension = Path::new(file_name)
-        .extension()
-        .map(|value| value.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-
-    if matches!(
-        extension.as_str(),
-        "jpeg" | "jpg" | "png" | "webp" | "gif" | "svg" | "bmp" | "avif"
-    ) {
-        Ok(())
-    } else {
-        Err(AppError::Unprocessable(
-            "Only image file uploads are allowed".to_string(),
-        ))
+    let extension = normalize_extension(
+        &Path::new(file_name)
+            .extension()
+            .map(|value| value.to_string_lossy().to_lowercase())
+            .unwrap_or_default(),
+    );
+    if is_image_extension(&extension) && extension != kind.extension() {
+        return Err(AppError::Unprocessable(
+            "Image content does not match file extension".to_string(),
+        ));
     }
+
+    Ok(ValidatedUpload {
+        content_type: kind.content_type().to_string(),
+        extension: kind.extension().to_string(),
+    })
 }
 
-fn validate_media_file(file_name: &str, content_type: &str, content: &[u8]) -> AppResult<()> {
-    if content.is_empty() {
+#[cfg(test)]
+fn validate_media_file(
+    file_name: &str,
+    content_type: &str,
+    content: &[u8],
+) -> AppResult<ValidatedUpload> {
+    validate_media_file_with_size(file_name, content_type, content, content.len() as u64)
+}
+
+fn validate_media_file_with_size(
+    file_name: &str,
+    content_type: &str,
+    content_prefix: &[u8],
+    size_bytes: u64,
+) -> AppResult<ValidatedUpload> {
+    if size_bytes == 0 {
         return Err(AppError::Unprocessable("Upload file is empty".to_string()));
     }
-    if content.len() > MAX_MEDIA_SIZE_BYTES {
+    if size_bytes > MAX_MEDIA_SIZE_BYTES as u64 {
         return Err(AppError::Unprocessable(
             "Upload file exceeds 200 MB".to_string(),
         ));
     }
 
-    let normalized_content_type = content_type.trim().to_lowercase();
+    reject_active_content(file_name, content_type, content_prefix)?;
+    if detect_image_kind(content_prefix).is_some()
+        || normalize_content_type(content_type).starts_with("image/")
+        || is_image_extension(&file_extension(file_name))
+    {
+        return validate_image_file_with_size(file_name, content_type, content_prefix, size_bytes);
+    }
+
+    let normalized_content_type = normalize_content_type(content_type);
     if BLOCKED_CONTENT_TYPES.contains(&normalized_content_type.as_str()) {
         return Err(AppError::Unprocessable(
             "Unsupported upload content_type".to_string(),
         ));
     }
 
-    let extension = Path::new(file_name)
-        .extension()
-        .map(|value| value.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let normalized_ext = normalize_extension(&extension);
+    let normalized_ext = file_extension(file_name);
     if BLOCKED_FILE_EXTENSIONS.contains(&normalized_ext.as_str()) {
         return Err(AppError::Unprocessable(
             "Unsupported upload file extension".to_string(),
         ));
     }
 
+    if normalized_content_type.starts_with("audio/")
+        || normalized_content_type.starts_with("video/")
+        || matches!(
+            normalized_ext.as_str(),
+            "mp4" | "webm" | "mp3" | "wav" | "ogg" | "flac"
+        )
+    {
+        let Some(kind) = detect_media_kind(content_prefix) else {
+            return Err(AppError::Unprocessable(
+                "Upload content is not a supported audio or video file".to_string(),
+            ));
+        };
+        if normalized_content_type != "application/octet-stream"
+            && !normalized_content_type.is_empty()
+            && normalized_content_type != kind.content_type()
+        {
+            return Err(AppError::Unprocessable(
+                "Media content does not match content_type".to_string(),
+            ));
+        }
+        if !normalized_ext.is_empty() && normalized_ext != kind.extension() {
+            return Err(AppError::Unprocessable(
+                "Media content does not match file extension".to_string(),
+            ));
+        }
+        return Ok(ValidatedUpload {
+            extension: kind.extension().to_string(),
+            content_type: kind.content_type().to_string(),
+        });
+    }
+
+    Ok(ValidatedUpload {
+        extension: guess_file_extension(file_name, &normalized_content_type),
+        content_type: if normalized_content_type.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            normalized_content_type
+        },
+    })
+}
+
+fn validate_direct_upload_declaration(
+    file_name: &str,
+    content_type: &str,
+    size_bytes: u64,
+) -> AppResult<()> {
+    if file_name.trim().is_empty() || file_name.chars().count() > 255 {
+        return Err(AppError::Unprocessable(
+            "Direct upload file name must contain 1-255 characters".to_string(),
+        ));
+    }
+    if size_bytes == 0 || size_bytes > MAX_MEDIA_SIZE_BYTES as u64 {
+        return Err(AppError::Unprocessable(
+            "Direct upload size must be between 1 byte and 200 MB".to_string(),
+        ));
+    }
+    let normalized_type = normalize_content_type(content_type);
+    let extension = file_extension(file_name);
+    if BLOCKED_CONTENT_TYPES.contains(&normalized_type.as_str())
+        || BLOCKED_FILE_EXTENSIONS.contains(&extension.as_str())
+        || extension.is_empty()
+    {
+        return Err(AppError::Unprocessable(
+            "Unsupported direct upload file type".to_string(),
+        ));
+    }
+    if normalized_type.is_empty() || normalized_type == "application/octet-stream" {
+        return Err(AppError::Unprocessable(
+            "A specific content_type is required for direct upload".to_string(),
+        ));
+    }
     Ok(())
+}
+
+fn normalize_content_type(value: &str) -> String {
+    value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+}
+
+fn file_extension(file_name: &str) -> String {
+    normalize_extension(
+        &Path::new(file_name)
+            .extension()
+            .map(|value| value.to_string_lossy().to_lowercase())
+            .unwrap_or_default(),
+    )
+}
+
+fn is_image_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "jpeg" | "jpg" | "png" | "webp" | "gif" | "svg" | "bmp" | "avif"
+    )
+}
+
+fn reject_active_content(file_name: &str, content_type: &str, content: &[u8]) -> AppResult<()> {
+    let normalized_content_type = normalize_content_type(content_type);
+    let extension = file_extension(file_name);
+    let has_blocked_extension = file_name
+        .split('.')
+        .skip(1)
+        .map(normalize_extension)
+        .any(|part| BLOCKED_FILE_EXTENSIONS.contains(&part.as_str()) || part == "svg");
+    if BLOCKED_CONTENT_TYPES.contains(&normalized_content_type.as_str())
+        || BLOCKED_FILE_EXTENSIONS.contains(&extension.as_str())
+        || has_blocked_extension
+        || extension == "svg"
+        || normalized_content_type == "image/svg+xml"
+        || looks_like_active_text(content)
+    {
+        return Err(AppError::Unprocessable(
+            "Active or executable upload content is not allowed".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn looks_like_active_text(content: &[u8]) -> bool {
+    let prefix = &content[..content.len().min(1024)];
+    let normalized = String::from_utf8_lossy(prefix)
+        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+        .to_lowercase();
+    normalized.starts_with("<!doctype html")
+        || normalized.starts_with("<html")
+        || normalized.starts_with("<script")
+        || normalized.starts_with("<?php")
+        || normalized.starts_with("#!/")
+        || normalized.starts_with("<svg")
+        || normalized.contains("<svg ")
+}
+
+fn detect_image_kind(content: &[u8]) -> Option<ImageKind> {
+    if content.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some(ImageKind::Jpeg);
+    }
+    if content.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(ImageKind::Png);
+    }
+    if content.starts_with(b"GIF87a") || content.starts_with(b"GIF89a") {
+        return Some(ImageKind::Gif);
+    }
+    if content.len() >= 12 && &content[..4] == b"RIFF" && &content[8..12] == b"WEBP" {
+        return Some(ImageKind::Webp);
+    }
+    if content.starts_with(b"BM") {
+        return Some(ImageKind::Bmp);
+    }
+    if content.len() >= 12 && &content[4..8] == b"ftyp" {
+        let brand = &content[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return Some(ImageKind::Avif);
+        }
+    }
+    None
+}
+
+fn detect_media_kind(content: &[u8]) -> Option<MediaKind> {
+    if content.len() >= 12 && &content[4..8] == b"ftyp" {
+        return Some(MediaKind::Mp4);
+    }
+    if content.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return Some(MediaKind::Webm);
+    }
+    if content.starts_with(b"ID3")
+        || (content.len() >= 2 && content[0] == 0xff && content[1] & 0xe0 == 0xe0)
+    {
+        return Some(MediaKind::Mp3);
+    }
+    if content.len() >= 12 && &content[..4] == b"RIFF" && &content[8..12] == b"WAVE" {
+        return Some(MediaKind::Wav);
+    }
+    if content.starts_with(b"OggS") {
+        return Some(MediaKind::Ogg);
+    }
+    if content.starts_with(b"fLaC") {
+        return Some(MediaKind::Flac);
+    }
+    None
 }
 
 fn build_local_public_url(public_base_url: &str, key: &str) -> String {
@@ -1244,15 +1778,17 @@ fn normalize_extension(ext: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::{
         DEFAULT_LOCAL_URL_PREFIX, StorageProvider, build_local_public_base_url, build_object_key,
-        build_region_candidates, infer_region_from_endpoint, join_public_url,
-        normalize_endpoint_with_bucket_fallback, normalize_provider, read_setting_with_fallback,
-        sanitize_relative_path, validate_media_file,
+        build_object_proxy_url, build_region_candidates, infer_region_from_endpoint,
+        join_public_url, normalize_endpoint_with_bucket_fallback, normalize_provider,
+        read_setting_with_fallback, reencode_image, sanitize_relative_path, validate_image_file,
+        validate_media_file,
     };
-    use crate::error::AppError;
+    use crate::{
+        error::AppError,
+        settings_repository::{SettingsSnapshot, keys},
+    };
 
     #[test]
     fn provider_normalization_supports_legacy_oss() {
@@ -1272,16 +1808,29 @@ mod tests {
 
     #[test]
     fn setting_fallback_prefers_primary_then_legacy() {
-        let mut map = HashMap::<String, String>::new();
-        map.insert("legacy_key".to_string(), "legacy-value".to_string());
+        let legacy_only = SettingsSnapshot::from_strings(&[(
+            keys::LEGACY_OBJECT_STORAGE_OSS_ENDPOINT,
+            "legacy-value",
+        )]);
         assert_eq!(
-            read_setting_with_fallback(&map, "primary_key", &["legacy_key"]),
+            read_setting_with_fallback(
+                &legacy_only,
+                keys::OBJECT_STORAGE_S3_ENDPOINT,
+                &[keys::LEGACY_OBJECT_STORAGE_OSS_ENDPOINT],
+            ),
             Some("legacy-value".to_string())
         );
 
-        map.insert("primary_key".to_string(), "primary-value".to_string());
+        let primary_and_legacy = SettingsSnapshot::from_strings(&[
+            (keys::OBJECT_STORAGE_S3_ENDPOINT, "primary-value"),
+            (keys::LEGACY_OBJECT_STORAGE_OSS_ENDPOINT, "legacy-value"),
+        ]);
         assert_eq!(
-            read_setting_with_fallback(&map, "primary_key", &["legacy_key"]),
+            read_setting_with_fallback(
+                &primary_and_legacy,
+                keys::OBJECT_STORAGE_S3_ENDPOINT,
+                &[keys::LEGACY_OBJECT_STORAGE_OSS_ENDPOINT],
+            ),
             Some("primary-value".to_string())
         );
     }
@@ -1308,6 +1857,14 @@ mod tests {
         assert_eq!(
             url,
             "https://cdn.example.com/storage/2026/04/my%20image.png"
+        );
+    }
+
+    #[test]
+    fn object_proxy_url_keeps_objects_behind_application_access_control() {
+        assert_eq!(
+            build_object_proxy_url("https://cdn.example.com", "private/my image.png"),
+            "https://cdn.example.com/storage/object/private/my%20image.png"
         );
     }
 
@@ -1344,6 +1901,35 @@ mod tests {
 
         let allowed = validate_media_file("doc.pdf", "application/pdf", b"pdf-content");
         assert!(allowed.is_ok());
+    }
+
+    #[test]
+    fn image_validation_uses_content_signature() {
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        let validated = validate_image_file("photo.png", "image/png", png).unwrap();
+        assert_eq!(validated.content_type, "image/png");
+        assert_eq!(validated.extension, "png");
+
+        assert!(matches!(
+            validate_image_file("photo.png", "image/png", b"<script>alert(1)</script>"),
+            Err(AppError::Unprocessable(_))
+        ));
+        assert!(matches!(
+            validate_image_file("photo.jpg", "image/jpeg", png),
+            Err(AppError::Unprocessable(_))
+        ));
+    }
+
+    #[test]
+    fn upload_validation_rejects_svg_and_dangerous_double_extensions() {
+        assert!(matches!(
+            validate_media_file("image.svg", "image/svg+xml", b"<svg></svg>"),
+            Err(AppError::Unprocessable(_))
+        ));
+        assert!(matches!(
+            validate_media_file("payload.php.png", "image/png", b"\x89PNG\r\n\x1a\nrest"),
+            Err(AppError::Unprocessable(_))
+        ));
     }
 
     #[test]
@@ -1384,5 +1970,45 @@ mod tests {
         let (endpoint, bucket) = normalize_endpoint_with_bucket_fallback("s3.hi168.com");
         assert_eq!(endpoint, "https://s3.hi168.com".to_string());
         assert_eq!(bucket, None);
+    }
+
+    #[test]
+    fn audio_and_video_validation_requires_matching_signatures() {
+        let mp4 = b"\0\0\0\x18ftypisom\0\0\0\0isom";
+        let validated = validate_media_file("clip.mp4", "video/mp4", mp4).unwrap();
+        assert_eq!(validated.content_type, "video/mp4");
+        assert!(validate_media_file("clip.mp4", "video/mp4", b"not-a-video").is_err());
+
+        let mp3 = b"ID3\x04\0\0\0\0\0\0";
+        let validated = validate_media_file("sound.mp3", "audio/mpeg", mp3).unwrap();
+        assert_eq!(validated.content_type, "audio/mpeg");
+        assert!(validate_media_file("sound.wav", "audio/wav", mp3).is_err());
+    }
+
+    #[tokio::test]
+    async fn image_reencode_removes_trailing_payload() {
+        let source = std::env::temp_dir().join(format!(
+            "nehex-image-sanitize-test-{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([12, 34, 56, 255]));
+        image.save(&source).unwrap();
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap();
+        file.write_all(b"<script>alert(1)</script>").unwrap();
+        drop(file);
+
+        let sanitized = reencode_image(&source, "png").await.unwrap();
+        let output = std::fs::read(&sanitized.path).unwrap();
+        assert!(
+            !output
+                .windows(b"<script>".len())
+                .any(|window| window == b"<script>")
+        );
+        assert!(image::load_from_memory_with_format(&output, image::ImageFormat::Png).is_ok());
+        let _ = std::fs::remove_file(source);
     }
 }

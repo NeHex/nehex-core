@@ -2,6 +2,7 @@ import { adminFetch } from '@/services/admin-api'
 
 export type ArticleItem = {
   id: number
+  version: string
   title: string
   articleTopImage?: string | null
   aiSummary?: string | null
@@ -30,6 +31,7 @@ type ArticleDetailResponse = {
 }
 
 export type ArticleUpsertPayload = {
+  expected_version?: string
   title: string
   articleTopImage?: string | null
   aiSummary?: string | null
@@ -40,6 +42,13 @@ export type ArticleUpsertPayload = {
   top: number
   status: number
   content?: string | null
+}
+
+const articleVersions = new Map<number, string>()
+
+function rememberArticle(item: ArticleItem): ArticleItem {
+  if (item?.id && item.version) articleVersions.set(item.id, item.version)
+  return item
 }
 
 export type ArticleListResult = {
@@ -101,7 +110,7 @@ export async function fetchArticleById(articleId: number): Promise<ArticleItem> 
     throw new Error('Unexpected article detail response format')
   }
 
-  return payload.data
+  return rememberArticle(payload.data)
 }
 
 export async function createArticle(payload: ArticleUpsertPayload): Promise<ArticleItem> {
@@ -110,16 +119,16 @@ export async function createArticle(payload: ArticleUpsertPayload): Promise<Arti
     body: JSON.stringify(payload),
   })
   const result = await parseJson<ArticleDetailResponse>(response)
-  return result.data
+  return rememberArticle(result.data)
 }
 
 export async function updateArticle(articleId: number, payload: ArticleUpsertPayload): Promise<ArticleItem> {
   const response = await adminFetch(`/admin-api/articles/${articleId}`, {
     method: 'PUT',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, expected_version: payload.expected_version || articleVersions.get(articleId) }),
   })
   const result = await parseJson<ArticleDetailResponse>(response)
-  return result.data
+  return rememberArticle(result.data)
 }
 
 export async function deleteArticle(articleId: number): Promise<void> {

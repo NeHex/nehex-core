@@ -1,17 +1,21 @@
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::Arc,
     time::{Instant, SystemTime},
 };
 
 use sqlx::PgPool;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio_util::task::TaskTracker;
+use uuid::Uuid;
 
 use crate::{
     cache::RuntimeCache,
     config::Settings,
-    rate_limit::LoginRateLimiter,
     routes::{ws_content_updates::ContentUpdatesHub, ws_online::OnlinePresenceHub},
+    security_store::SecurityStore,
+    websocket_limits::WebSocketConnectionLimiter,
 };
 
 #[derive(Clone)]
@@ -22,10 +26,14 @@ pub struct AppState {
     pub admin_index_cache: Arc<RwLock<Option<AdminIndexTemplateCache>>>,
     pub admin_path_cache: Arc<RwLock<Option<AdminPathCache>>>,
     pub runtime_cache: Arc<RuntimeCache>,
-    pub login_rate_limiter: Arc<LoginRateLimiter>,
+    pub security_store: Arc<SecurityStore>,
     pub backup_restore_lock: Arc<Mutex<()>>,
+    pub upload_semaphore: Arc<Semaphore>,
+    pub websocket_limiter: Arc<WebSocketConnectionLimiter>,
     pub online_presence_hub: Arc<OnlinePresenceHub>,
     pub content_updates_hub: Arc<ContentUpdatesHub>,
+    pub background_tasks: TaskTracker,
+    pub background_job_handles: Arc<Mutex<HashMap<Uuid, tokio::task::AbortHandle>>>,
 }
 
 #[derive(Debug)]

@@ -3,9 +3,13 @@ name = "backend-rust"
 version = "1.3.1"
 edition = "2024"
 
+[features]
+default = []
+sqlx-checked = []
+
 [dependencies]
 anyhow = "1.0"
-axum = { version = "0.8", features = ["http2", "ws", "multipart"] }
+axum = { version = "0.8", features = ["http2", "ws", "multipart", "macros"] }
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 futures-util = "0.3"
@@ -14,7 +18,7 @@ mime_guess = "2.0"
 once_cell = "1.21"
 regex = "1.12"
 rand = "0.8"
-redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
+redis = { version = "0.27", default-features = false, features = ["tokio-comp", "script"] }
 aws-credential-types = "1.2"
 aws-sdk-s3 = { version = "1.56", default-features = false, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
 flate2 = "1.1"
@@ -25,14 +29,16 @@ pbkdf2 = "0.12"
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
+image = { version = "0.25.10", default-features = false, features = ["avif", "bmp", "gif", "jpeg", "png", "webp"] }
 base64 = "0.22"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono", "derive"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid", "json", "derive", "migrate", "macros"] }
 thiserror = "2.0"
+uuid = { version = "1.11", features = ["serde", "v4"] }
 tokio = { version = "1.48", features = ["full"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 url = "2.5"

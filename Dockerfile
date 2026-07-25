@@ -54,13 +54,17 @@ RUN sed -i "s@deb.debian.org@mirrors.aliyun.com@g" /etc/apt/sources.list.d/debia
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/*
 
+RUN groupadd --gid 10001 nehex && useradd --uid 10001 --gid nehex --create-home nehex
+
 WORKDIR /app
 
 COPY --from=backend-builder /app/backend-rust-release ./backend-rust/backend-rust
 COPY --from=frontend-builder /app/app/nehex-admin/dist ./app/nehex-admin/dist
 
-RUN mkdir -p /app/storage /app/backups
+RUN mkdir -p /app/storage /app/backups && chown -R nehex:nehex /app
+
+USER nehex
 
 EXPOSE 7878
 
-CMD ["/app/backend-rust/backend-rust"]
+CMD ["/bin/sh", "-c", "/app/backend-rust/backend-rust migrate && exec /app/backend-rust/backend-rust"]

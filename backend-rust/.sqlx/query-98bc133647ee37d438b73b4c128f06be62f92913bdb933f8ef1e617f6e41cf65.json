@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE background_job\n        SET status = 'succeeded', progress = 100, result = $2,\n            error_message = NULL, finished_at = CURRENT_TIMESTAMP\n        WHERE id = $1 AND status = 'running'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "98bc133647ee37d438b73b4c128f06be62f92913bdb933f8ef1e617f6e41cf65"
+}

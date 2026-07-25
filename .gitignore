@@ -3,6 +3,24 @@ __pycache__/
 *.pyc
 .env
 .env.docker
+.env.*
+!.env.example
+
+# Runtime data and credentials
+storage/
+backups/
+logs/
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.jks
+*.keystore
 
 # Rust
 backend-rust/target/
+app/nehex-admin/node_modules/
+app/nehex-admin/dist/

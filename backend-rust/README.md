@@ -1,6 +1,6 @@
-# NeHex Core Rust Backend (WIP)
+# NeHex Core Rust Backend
 
-This is the in-progress Rust replacement backend for `nehex-core`.
+This is the Rust backend for `nehex-core`.
 
 ## Current status
 
@@ -17,6 +17,11 @@ Implemented runtime foundation:
 - online presence websocket (`/ws/online`)
 - content updates websocket (`/ws/content-updates`)
 - content sync compensation APIs (`/api/sync/version`, `/api/sync/changes`)
+- versioned SQLx migrations and startup schema checks
+- Redis-backed session revocation and public/admin rate limits
+- multi-admin RBAC, immutable audit logs, metrics, request IDs, and readiness/liveness probes
+- observable background jobs with retry, dedupe, cancellation, and interruption recovery
+- OpenAPI 3.1 at `/openapi.json`, public API aliases under `/api/v1`, and `zh-CN`/`en` response localization
 
 Migrated public endpoints:
 - `GET /article`
@@ -45,6 +50,7 @@ Notes:
 - object storage upload supports `local`, `r2`, `s3`, `aliyun_oss`, `hi168_s3`
 - legacy `object_storage_oss_*` settings are mapped to `s3` config keys
 - `object_storage_public_base_url` is honored for URL generation
+- external S3-compatible providers support constrained presigned direct upload; completion always downloads and validates/re-encodes the object before final persistence
 
 Migrated admin endpoints:
 - `GET /admin-api/install/status`
@@ -116,6 +122,19 @@ cargo run
 
 The server uses `.env` in repository root and expects PostgreSQL to be reachable.
 
+## Verify
+
+```bash
+cargo fmt --all -- --check
+cargo check --locked
+cargo test --locked
+cargo clippy --locked --all-targets --all-features -- -D warnings
+```
+
+The repository-level `scripts/backend-integration.sh` performs destructive schema reset only for database URLs containing `test` and covers PostgreSQL/Redis migrations, auth, RBAC, content lifecycle, privacy, jobs, backup restore, audit, and metrics.
+
+Local external-service mocks are defined in `../docker-compose.mock.yml` (Mailpit, MinIO, and an OpenAI/Anthropic-compatible AI mock). Performance fixtures are loaded with `../scripts/load-performance-fixture.sh small|medium|large|clean`; the script refuses database URLs that do not contain `test`.
+
 ## Mirror (CN)
 
 For users in Mainland China:
@@ -127,3 +146,20 @@ For users in Mainland China:
 export RUSTUP_DIST_SERVER="https://mirrors.aliyun.com/rustup"
 export RUSTUP_UPDATE_ROOT="https://mirrors.aliyun.com/rustup/rustup"
 ```
+# Database migrations
+
+Run versioned SQLx migrations before starting the API:
+
+```bash
+cargo run --locked -- migrate
+```
+
+Critical PostgreSQL contracts are compile-checked behind `sqlx-checked`. After applying migrations to a test database, run:
+
+```bash
+DATABASE_URL=postgresql://... cargo check --locked --features sqlx-checked
+```
+
+The checked metadata in `.sqlx/` also allows deterministic offline CI checks with `SQLX_OFFLINE=true`.
+
+The production container runs this command before launching the server. Normal API startup only checks migration status and does not modify the schema.

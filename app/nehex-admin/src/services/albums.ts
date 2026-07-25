@@ -2,6 +2,7 @@ import { adminFetch } from '@/services/admin-api'
 
 export type AlbumItem = {
   id: number
+  version: string
   title: string
   cover?: string | null
   class: string
@@ -20,11 +21,18 @@ type AlbumDetailResponse = {
 }
 
 export type AlbumUpsertPayload = {
+  expected_version?: string
   title: string
   cover?: string | null
   class: string
   like_count: number
   img_urls?: string | null
+}
+
+const albumVersions = new Map<number, string>()
+const rememberAlbum = (item: AlbumItem) => {
+  if (item?.id && item.version) albumVersions.set(item.id, item.version)
+  return item
 }
 
 async function parseJson<T>(response: Response): Promise<T> {
@@ -41,6 +49,7 @@ export async function fetchAlbums(): Promise<AlbumItem[]> {
     throw new Error('Unexpected albums response format')
   }
 
+  payload.data.forEach(rememberAlbum)
   return payload.data
 }
 
@@ -54,7 +63,7 @@ export async function fetchAlbumById(albumId: number): Promise<AlbumItem> {
     throw new Error('Unexpected album detail response format')
   }
 
-  return payload.data
+  return rememberAlbum(payload.data)
 }
 
 export async function createAlbum(payload: AlbumUpsertPayload): Promise<AlbumItem> {
@@ -66,19 +75,19 @@ export async function createAlbum(payload: AlbumUpsertPayload): Promise<AlbumIte
   if (!result?.data) {
     throw new Error('Unexpected create album response format')
   }
-  return result.data
+  return rememberAlbum(result.data)
 }
 
 export async function updateAlbum(albumId: number, payload: AlbumUpsertPayload): Promise<AlbumItem> {
   const response = await adminFetch(`/admin-api/albums/${albumId}`, {
     method: 'PUT',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, expected_version: payload.expected_version || albumVersions.get(albumId) }),
   })
   const result = await parseJson<AlbumDetailResponse>(response)
   if (!result?.data) {
     throw new Error('Unexpected update album response format')
   }
-  return result.data
+  return rememberAlbum(result.data)
 }
 
 export async function deleteAlbum(albumId: number): Promise<void> {

@@ -88,11 +88,7 @@ impl Drop for LogBufferWriter {
 
 impl LogBufferWriter {
     fn drain_complete_lines(&mut self) {
-        loop {
-            let Some(pos) = self.pending.iter().position(|byte| *byte == b'\n') else {
-                break;
-            };
-
+        while let Some(pos) = self.pending.iter().position(|byte| *byte == b'\n') {
             let mut line_bytes = self.pending.drain(..=pos).collect::<Vec<u8>>();
             if line_bytes.last() == Some(&b'\n') {
                 line_bytes.pop();

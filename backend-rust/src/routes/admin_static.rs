@@ -152,10 +152,10 @@ async fn get_admin_manager_web_path(state: &AppState) -> String {
 
     {
         let cache_guard = state.admin_path_cache.read().await;
-        if let Some(cache) = cache_guard.as_ref() {
-            if cache.expires_at > now {
-                return cache.value.clone();
-            }
+        if let Some(cache) = cache_guard.as_ref()
+            && cache.expires_at > now
+        {
+            return cache.value.clone();
         }
     }
 
@@ -198,10 +198,10 @@ async fn read_admin_index_template(state: &AppState) -> AppResult<String> {
 
     {
         let cache_guard = state.admin_index_cache.read().await;
-        if let Some(cache) = cache_guard.as_ref() {
-            if cache.mtime == mtime {
-                return Ok(cache.content.clone());
-            }
+        if let Some(cache) = cache_guard.as_ref()
+            && cache.mtime == mtime
+        {
+            return Ok(cache.content.clone());
         }
     }
 

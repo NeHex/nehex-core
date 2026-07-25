@@ -19,10 +19,14 @@ use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tar::Archive;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{Duration, timeout};
 use tokio_util::io::ReaderStream;
 
 use crate::{
+    background_job_service,
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -36,6 +40,7 @@ const MAX_BACKUP_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_BACKUP_EXTRACT_ENTRIES: u64 = 100_000;
 const MAX_BACKUP_EXTRACT_FILES: u64 = 50_000;
 const MAX_BACKUP_EXTRACT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_BACKUP_COMPRESSION_RATIO: u64 = 200;
 const MAX_BACKUP_PATH_DEPTH: usize = 32;
 const MAX_BACKUP_PATH_COMPONENT_BYTES: usize = 255;
 const DEFAULT_LOCAL_STORAGE_ROOT: &str = "storage";
@@ -46,6 +51,7 @@ static BACKUP_FILENAME_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 const APP_TABLE_ORDER: &[&str] = &[
+    "admin_account",
     "settings",
     "article",
     "singlepage",
@@ -59,6 +65,8 @@ const APP_TABLE_ORDER: &[&str] = &[
     "media_image",
     "kuma_movie",
     "mail_log",
+    "content_change_log",
+    "content_version",
 ];
 
 #[derive(Serialize)]
@@ -73,6 +81,7 @@ pub struct AdminBackupItem {
     size_bytes: i64,
     created_at: NaiveDateTime,
     updated_at: NaiveDateTime,
+    sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -83,6 +92,23 @@ pub struct AdminBackupListResponse {
 #[derive(Serialize)]
 pub struct AdminBackupDetailResponse {
     data: AdminBackupItem,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct AdminBackupRestoreJobItem {
+    id: uuid::Uuid,
+    source_filename: String,
+    safety_backup_filename: Option<String>,
+    requested_by: String,
+    status: String,
+    error_message: Option<String>,
+    started_at: NaiveDateTime,
+    finished_at: Option<NaiveDateTime>,
+}
+
+#[derive(Serialize)]
+pub struct AdminBackupRestoreJobListResponse {
+    data: Vec<AdminBackupRestoreJobItem>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +136,8 @@ struct DatabaseTableSnapshot {
 #[derive(Serialize)]
 struct SnapshotMetaPayload {
     created_at: String,
+    app_version: String,
+    schema_version: i64,
     project_root: String,
     storage: SnapshotStorageMeta,
 }
@@ -132,7 +160,7 @@ pub async fn admin_list_backups(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminBackupListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let data = list_admin_backups(&state).await?;
     Ok(Json(AdminBackupListResponse { data }))
 }
@@ -142,9 +170,37 @@ pub async fn admin_create_backup(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminBackupDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let data = create_admin_backup(&state).await?;
     Ok(Json(AdminBackupDetailResponse { data }))
+}
+
+pub async fn admin_create_backup_job(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+) -> AppResult<Json<background_job_service::BackgroundJobCreatedResponse>> {
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let job_id = background_job_service::spawn(
+        &state,
+        "backup.create",
+        &principal.account,
+        background_job_service::JobOptions {
+            max_attempts: 1,
+            dedupe_key: Some("backup:create".to_string()),
+        },
+        |state| {
+            Box::pin(async move {
+                let backup = create_admin_backup(&state).await?;
+                serde_json::to_value(backup).map_err(|error| {
+                    AppError::internal(format!("Failed to serialize backup job result: {error}"))
+                })
+            })
+        },
+    )
+    .await?;
+
+    Ok(Json(background_job_service::created_response(job_id)))
 }
 
 pub async fn admin_download_backup(
@@ -153,7 +209,7 @@ pub async fn admin_download_backup(
     headers: HeaderMap,
     Path(filename): Path<String>,
 ) -> AppResult<Response> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let backup_file = get_admin_backup_file_path(&state, &filename).await?;
     let backup_name = backup_file
@@ -188,7 +244,7 @@ pub async fn admin_delete_backup(
     headers: HeaderMap,
     Path(filename): Path<String>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let deleted = delete_admin_backup(&state, &filename).await?;
     Ok(Json(AdminActionResponse {
@@ -204,9 +260,15 @@ pub async fn admin_restore_backup(
     Path(filename): Path<String>,
     Json(payload): Json<AdminBackupRestoreRequest>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
-    restore_admin_backup(&state, &filename, payload.confirm_overwrite).await?;
+    restore_admin_backup(
+        &state,
+        &filename,
+        payload.confirm_overwrite,
+        &principal.account,
+    )
+    .await?;
     Ok(Json(AdminActionResponse {
         success: true,
         message: "备份恢复完成，现有数据已覆盖".to_string(),
@@ -219,11 +281,36 @@ pub async fn admin_upload_and_restore_backup(
     headers: HeaderMap,
     multipart: Multipart,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let account_hash = hex::encode(Sha256::digest(principal.account.trim().as_bytes()));
+    state
+        .security_store
+        .consume_rate_limit(
+            &format!("backup-upload:account:{account_hash}"),
+            state.settings.upload_rate_limit_per_minute,
+            60,
+        )
+        .await?;
+    let _permit = state
+        .upload_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests("Too many concurrent uploads".to_string()))?;
 
-    let upload = read_upload_restore_payload(multipart).await?;
-    let item = save_uploaded_backup(&state, &upload.file_name, &upload.file_bytes).await?;
-    restore_admin_backup(&state, &item.filename, upload.confirm_overwrite).await?;
+    let upload = timeout(
+        Duration::from_secs(state.settings.upload_timeout_seconds.max(1)),
+        read_upload_restore_payload(multipart),
+    )
+    .await
+    .map_err(|_| AppError::Unprocessable("Backup upload timed out".to_string()))??;
+    let item = save_uploaded_backup(&state, &upload).await?;
+    restore_admin_backup(
+        &state,
+        &item.filename,
+        upload.confirm_overwrite,
+        &principal.account,
+    )
+    .await?;
 
     Ok(Json(AdminActionResponse {
         success: true,
@@ -231,12 +318,43 @@ pub async fn admin_upload_and_restore_backup(
     }))
 }
 
+pub async fn admin_list_backup_restore_jobs(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+) -> AppResult<Json<AdminBackupRestoreJobListResponse>> {
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let data = sqlx::query_as::<_, AdminBackupRestoreJobItem>(
+        r#"
+        SELECT id, source_filename, safety_backup_filename, requested_by, status,
+               error_message, started_at, finished_at
+        FROM backup_restore_job
+        ORDER BY started_at DESC, id DESC
+        LIMIT 100
+        "#,
+    )
+    .fetch_all(&state.db_pool)
+    .await
+    .map_err(|error| AppError::internal(format!("Failed to list restore jobs: {error}")))?;
+    Ok(Json(AdminBackupRestoreJobListResponse { data }))
+}
+
 #[derive(Default)]
 struct UploadRestorePayload {
     file_name: String,
-    file_bytes: Vec<u8>,
+    temp_path: Option<PathBuf>,
+    size_bytes: u64,
+    sha256: String,
     confirm_overwrite: bool,
     has_file_field: bool,
+}
+
+impl Drop for UploadRestorePayload {
+    fn drop(&mut self) {
+        if let Some(path) = self.temp_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 async fn read_upload_restore_payload(mut multipart: Multipart) -> AppResult<UploadRestorePayload> {
@@ -262,6 +380,11 @@ async fn read_upload_restore_payload(mut multipart: Multipart) -> AppResult<Uplo
         if name != "file" {
             continue;
         }
+        if payload.has_file_field {
+            return Err(AppError::Unprocessable(
+                "Only one backup file is allowed".to_string(),
+            ));
+        }
         payload.has_file_field = true;
 
         payload.file_name = field
@@ -270,11 +393,35 @@ async fn read_upload_restore_payload(mut multipart: Multipart) -> AppResult<Uplo
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "backup.tar.gz".to_string());
 
-        let bytes = field
-            .bytes()
+        let temp_path = backup_tmp_upload_path();
+        let mut output = tokio::fs::File::create(&temp_path).await.map_err(|error| {
+            AppError::internal(format!("Failed to create backup upload temp file: {error}"))
+        })?;
+        let mut hasher = Sha256::new();
+        let mut field = field;
+        while let Some(chunk) = field
+            .chunk()
             .await
-            .map_err(|error| AppError::Unprocessable(format!("Invalid upload file: {error}")))?;
-        payload.file_bytes = bytes.to_vec();
+            .map_err(|error| AppError::Unprocessable(format!("Invalid upload file: {error}")))?
+        {
+            payload.size_bytes = payload.size_bytes.saturating_add(chunk.len() as u64);
+            if payload.size_bytes > MAX_BACKUP_UPLOAD_BYTES as u64 {
+                drop(output);
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err(AppError::Unprocessable(
+                    "备份文件不能超过 512MB".to_string(),
+                ));
+            }
+            hasher.update(&chunk);
+            output.write_all(&chunk).await.map_err(|error| {
+                AppError::internal(format!("Failed to write backup upload temp file: {error}"))
+            })?;
+        }
+        output.flush().await.map_err(|error| {
+            AppError::internal(format!("Failed to flush backup upload temp file: {error}"))
+        })?;
+        payload.sha256 = hex::encode(hasher.finalize());
+        payload.temp_path = Some(temp_path);
     }
 
     if !payload.has_file_field {
@@ -282,7 +429,7 @@ async fn read_upload_restore_payload(mut multipart: Multipart) -> AppResult<Uplo
             "Missing upload file field `file`".to_string(),
         ));
     }
-    if payload.file_bytes.is_empty() {
+    if payload.size_bytes == 0 {
         return Err(AppError::Unprocessable("上传备份文件为空".to_string()));
     }
 
@@ -334,6 +481,7 @@ async fn list_admin_backups(state: &AppState) -> AppResult<Vec<AdminBackupItem>>
 }
 
 async fn create_admin_backup(state: &AppState) -> AppResult<AdminBackupItem> {
+    let started_at = std::time::Instant::now();
     ensure_backup_directories(state).await?;
 
     let filename = build_backup_filename();
@@ -369,28 +517,43 @@ async fn create_admin_backup(state: &AppState) -> AppResult<AdminBackupItem> {
     if result.is_err() {
         let _ = tokio::fs::remove_file(&backup_path).await;
     }
-    result?;
+    if let Err(error) = result {
+        crate::metrics::record_backup(
+            started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            0,
+            false,
+        );
+        return Err(error);
+    }
 
-    to_backup_item(backup_path).await
+    write_backup_checksum(&backup_path).await?;
+    let item = to_backup_item(backup_path).await?;
+    crate::metrics::record_backup(
+        started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        item.size_bytes.max(0) as u64,
+        true,
+    );
+    Ok(item)
 }
 
 async fn save_uploaded_backup(
     state: &AppState,
-    file_name: &str,
-    content: &[u8],
+    upload: &UploadRestorePayload,
 ) -> AppResult<AdminBackupItem> {
-    validate_uploaded_backup_file_name(file_name)?;
+    validate_uploaded_backup_file_name(&upload.file_name)?;
     ensure_backup_directories(state).await?;
-
-    if content.is_empty() {
-        return Err(AppError::Unprocessable("上传备份文件为空".to_string()));
-    }
-    if content.len() > MAX_BACKUP_UPLOAD_BYTES {
-        return Err(AppError::Unprocessable(
-            "备份文件不能超过 512MB".to_string(),
-        ));
-    }
-    if content.len() < 2 || content[..2] != [0x1f, 0x8b] {
+    let source = upload
+        .temp_path
+        .as_ref()
+        .ok_or_else(|| AppError::Unprocessable("上传备份文件为空".to_string()))?;
+    let mut file = tokio::fs::File::open(source).await.map_err(|error| {
+        AppError::internal(format!("Failed to inspect uploaded backup: {error}"))
+    })?;
+    let mut prefix = [0_u8; 2];
+    file.read_exact(&mut prefix)
+        .await
+        .map_err(|_| AppError::Unprocessable("上传备份文件为空".to_string()))?;
+    if prefix != [0x1f, 0x8b] {
         return Err(AppError::Unprocessable(
             "上传文件不是有效的 gzip 备份压缩包".to_string(),
         ));
@@ -398,9 +561,21 @@ async fn save_uploaded_backup(
 
     let filename = build_backup_filename();
     let path = backup_root(state).join(filename);
-    tokio::fs::write(&path, content)
-        .await
-        .map_err(|error| AppError::internal(format!("Failed to save uploaded backup: {error}")))?;
+    if let Err(error) = async {
+        tokio::fs::copy(source, &path).await.map_err(|error| {
+            AppError::internal(format!("Failed to save uploaded backup: {error}"))
+        })?;
+        tokio::fs::remove_file(source).await.map_err(|error| {
+            AppError::internal(format!("Failed to remove backup upload temp file: {error}"))
+        })?;
+        write_checksum_sidecar(&path, &upload.sha256).await
+    }
+    .await
+    {
+        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_file(checksum_path(&path)).await;
+        return Err(error);
+    }
 
     to_backup_item(path).await
 }
@@ -412,6 +587,7 @@ async fn delete_admin_backup(state: &AppState, filename: &str) -> AppResult<Admi
     tokio::fs::remove_file(&target)
         .await
         .map_err(|error| AppError::internal(format!("Failed to delete backup file: {error}")))?;
+    let _ = tokio::fs::remove_file(checksum_path(&target)).await;
 
     Ok(item)
 }
@@ -420,6 +596,7 @@ async fn restore_admin_backup(
     state: &AppState,
     filename: &str,
     confirm_overwrite: bool,
+    requested_by: &str,
 ) -> AppResult<()> {
     if !confirm_overwrite {
         return Err(AppError::Unprocessable(
@@ -432,16 +609,76 @@ async fn restore_admin_backup(
         .try_lock()
         .map_err(|_| AppError::Conflict("已有备份恢复任务正在执行".to_string()))?;
 
-    let backup_path = get_admin_backup_file_path(state, filename).await?;
-    let tmp_root = backup_tmp_root(state).join(format!("restore-{}", random_hex(8)));
-
-    tokio::fs::create_dir_all(&tmp_root)
+    let mut lock_connection = state.db_pool.acquire().await.map_err(|error| {
+        AppError::ServiceUnavailable(format!("无法获取恢复任务数据库连接: {error}"))
+    })?;
+    let locked = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+        .bind(0x4e65_4865_7852_5354_i64)
+        .fetch_one(&mut *lock_connection)
         .await
-        .map_err(|error| {
-            AppError::internal(format!("Failed to create restore temp root: {error}"))
-        })?;
+        .map_err(|error| AppError::internal(format!("无法获取恢复任务互斥锁: {error}")))?;
+    if !locked {
+        return Err(AppError::Conflict("已有备份恢复任务正在执行".to_string()));
+    }
+
+    let restore_result = restore_admin_backup_locked(state, filename, requested_by).await;
+    let unlock_result = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
+        .bind(0x4e65_4865_7852_5354_i64)
+        .fetch_one(&mut *lock_connection)
+        .await;
+    if !matches!(unlock_result, Ok(true)) {
+        let unlock_error = match unlock_result {
+            Ok(false) => "advisory lock was not owned by the restore connection".to_string(),
+            Err(error) => error.to_string(),
+            Ok(true) => unreachable!(),
+        };
+        tracing::error!(error = %unlock_error, "failed to release backup restore advisory lock");
+        let _ = lock_connection.close().await;
+        return match restore_result {
+            Err(error) => Err(error),
+            Ok(()) => Err(AppError::internal(format!(
+                "Failed to release backup restore lock: {unlock_error}"
+            ))),
+        };
+    }
+    restore_result
+}
+
+async fn restore_admin_backup_locked(
+    state: &AppState,
+    filename: &str,
+    requested_by: &str,
+) -> AppResult<()> {
+    let backup_path = get_admin_backup_file_path(state, filename).await?;
+    verify_backup_checksum(&backup_path).await?;
+    let tmp_root = backup_tmp_root(state).join(format!("restore-{}", random_hex(8)));
+    let job_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO backup_restore_job (id, source_filename, requested_by, status) VALUES ($1, $2, $3, 'running')",
+    )
+    .bind(job_id)
+    .bind(filename)
+    .bind(requested_by)
+    .execute(&state.db_pool)
+    .await
+    .map_err(|error| AppError::internal(format!("Failed to create restore job: {error}")))?;
 
     let result = async {
+        tokio::fs::create_dir_all(&tmp_root)
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("Failed to create restore temp root: {error}"))
+            })?;
+        let safety_backup = create_admin_backup(state).await?;
+        sqlx::query("UPDATE backup_restore_job SET safety_backup_filename = $1 WHERE id = $2")
+            .bind(&safety_backup.filename)
+            .bind(job_id)
+            .execute(&state.db_pool)
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("Failed to record restore safety backup: {error}"))
+            })?;
+
         let archive_source = backup_path.clone();
         let archive_target = tmp_root.clone();
         tokio::task::spawn_blocking(move || {
@@ -464,6 +701,17 @@ async fn restore_admin_backup(
 
         restore_database_snapshot(state, &snapshot_root).await?;
         restore_storage_snapshot(state, &snapshot_root).await?;
+        let restored_accounts = sqlx::query_scalar::<_, String>(
+            "SELECT account FROM admin_account WHERE enabled = TRUE",
+        )
+        .fetch_all(&state.db_pool)
+        .await
+        .map_err(|error| {
+            AppError::internal(format!("Failed to load restored admin accounts: {error}"))
+        })?;
+        for account in restored_accounts {
+            state.security_store.bump_account_version(&account).await?;
+        }
         state.runtime_cache.clear().await;
 
         Ok::<(), AppError>(())
@@ -471,6 +719,19 @@ async fn restore_admin_backup(
     .await;
 
     let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+    let (status, error_message) = match &result {
+        Ok(()) => ("succeeded", None),
+        Err(error) => ("failed", Some(truncate_error_message(&error.to_string()))),
+    };
+    sqlx::query(
+        "UPDATE backup_restore_job SET status = $1, error_message = $2, finished_at = CURRENT_TIMESTAMP WHERE id = $3",
+    )
+    .bind(status)
+    .bind(error_message)
+    .bind(job_id)
+    .execute(&state.db_pool)
+    .await
+    .map_err(|error| AppError::internal(format!("Failed to finalize restore job: {error}")))?;
     result
 }
 
@@ -510,6 +771,7 @@ async fn to_backup_item(path: PathBuf) -> AppResult<AdminBackupItem> {
         size_bytes: metadata.len().min(i64::MAX as u64) as i64,
         created_at: system_time_to_naive_datetime(created_time),
         updated_at: system_time_to_naive_datetime(modified_time),
+        sha256: read_checksum_sidecar(&path).await.ok(),
     })
 }
 
@@ -601,7 +863,7 @@ async fn restore_database_snapshot(state: &AppState, snapshot_root: &StdPath) ->
 
     let mut table_rows_map: HashMap<String, Value> = HashMap::new();
     for table in payload.tables {
-        if !existing_tables.iter().any(|name| *name == table.name) {
+        if !existing_tables.contains(&table.name) {
             continue;
         }
         if !table.rows.is_array() {
@@ -656,6 +918,61 @@ async fn restore_database_snapshot(state: &AppState, snapshot_root: &StdPath) ->
             .map_err(|error| {
                 AppError::Unprocessable(format!("恢复表 `{table_name}` 失败: {error}"))
             })?;
+
+        let sequence_column = if items.iter().any(|item| item.get("id").is_some()) {
+            Some("id")
+        } else if items.iter().any(|item| item.get("seq").is_some()) {
+            Some("seq")
+        } else {
+            None
+        };
+        if let Some(sequence_column) = sequence_column {
+            let reset_sequence_sql = format!(
+                r#"
+                SELECT setval(
+                    pg_get_serial_sequence('{table_name}', '{sequence_column}'),
+                    GREATEST(COALESCE(MAX({sequence_column}), 0), 1),
+                    COALESCE(MAX({sequence_column}), 0) > 0
+                )
+                FROM {quoted_table}
+                "#
+            );
+            sqlx::query(&reset_sequence_sql)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| {
+                    AppError::Unprocessable(format!("恢复表 `{table_name}` 自增序列失败: {error}"))
+                })?;
+        }
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO admin_account (account, password_hash, role, enabled)
+        SELECT account.setting_content, password.setting_content, 'super_admin', TRUE
+        FROM settings account
+        JOIN settings password ON password.setting_key = 'user_account_password'
+        WHERE account.setting_key = 'user_account'
+          AND COALESCE(account.setting_content, '') <> ''
+          AND COALESCE(password.setting_content, '') <> ''
+          AND NOT EXISTS (SELECT 1 FROM admin_account)
+        ON CONFLICT (account) DO NOTHING
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| AppError::Unprocessable(format!("恢复旧备份中的管理员账户失败: {error}")))?;
+
+    let enabled_admin_count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*)::bigint FROM admin_account WHERE enabled = TRUE",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| AppError::internal(format!("Failed to validate restored admins: {error}")))?;
+    if enabled_admin_count == 0 {
+        return Err(AppError::Unprocessable(
+            "备份中没有可用的管理员账户，已取消恢复".to_string(),
+        ));
     }
 
     tx.commit().await.map_err(|error| {
@@ -676,17 +993,17 @@ async fn snapshot_storage(
     let mut copied = false;
     let mut file_count = 0_u64;
 
-    if let Ok(source_meta) = source_meta {
-        if source_meta.is_dir() {
-            let src = local_storage_root.clone();
-            let dst = storage_target.clone();
-            file_count = tokio::task::spawn_blocking(move || copy_dir_recursive(&src, &dst))
-                .await
-                .map_err(|error| {
-                    AppError::internal(format!("Backup storage task join failed: {error}"))
-                })??;
-            copied = true;
-        }
+    if let Ok(source_meta) = source_meta
+        && source_meta.is_dir()
+    {
+        let src = local_storage_root.clone();
+        let dst = storage_target.clone();
+        file_count = tokio::task::spawn_blocking(move || copy_dir_recursive(&src, &dst))
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("Backup storage task join failed: {error}"))
+            })??;
+        copied = true;
     }
 
     Ok(SnapshotStorageMeta {
@@ -703,6 +1020,8 @@ async fn write_snapshot_meta(
 ) -> AppResult<()> {
     let payload = SnapshotMetaPayload {
         created_at: Utc::now().to_rfc3339(),
+        app_version: state.settings.app_version.clone(),
+        schema_version: crate::migrations::latest_version(),
         project_root: state.paths.project_root.to_string_lossy().to_string(),
         storage: SnapshotStorageMeta {
             local_storage_root: storage_meta.local_storage_root.clone(),
@@ -743,16 +1062,9 @@ async fn restore_storage_snapshot(state: &AppState, snapshot_root: &StdPath) -> 
         ));
     }
 
-    let clear_target = target_root.clone();
-    tokio::task::spawn_blocking(move || clear_directory(&clear_target))
-        .await
-        .map_err(|error| {
-            AppError::internal(format!("Storage clear task join failed: {error}"))
-        })??;
-
     let src = storage_src.clone();
-    let dst = target_root.clone();
-    tokio::task::spawn_blocking(move || copy_dir_recursive(&src, &dst))
+    let target = target_root.clone();
+    tokio::task::spawn_blocking(move || replace_directory_atomically(&src, &target))
         .await
         .map_err(|error| {
             AppError::internal(format!("Storage restore task join failed: {error}"))
@@ -787,6 +1099,7 @@ fn extract_backup_archive_safely(archive_path: &StdPath, dest_root: &StdPath) ->
     let file = std::fs::File::open(archive_path).map_err(|error| {
         AppError::Unprocessable(format!("备份文件格式错误，必须是 tar.gz 压缩包: {error}"))
     })?;
+    let compressed_bytes = file.metadata().map(|value| value.len()).unwrap_or(0).max(1);
 
     let decoder = GzDecoder::new(file);
     let mut archive = Archive::new(decoder);
@@ -862,6 +1175,14 @@ fn extract_backup_archive_safely(archive_path: &StdPath, dest_root: &StdPath) ->
                 "备份文件解压后体积超过限制".to_string(),
             ));
         }
+        let ratio_limit = compressed_bytes
+            .saturating_mul(MAX_BACKUP_COMPRESSION_RATIO)
+            .max(64 * 1024 * 1024);
+        if total_extract_bytes > ratio_limit {
+            return Err(AppError::Unprocessable(
+                "备份压缩比异常，拒绝解压".to_string(),
+            ));
+        }
 
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
@@ -878,14 +1199,15 @@ fn extract_backup_archive_safely(archive_path: &StdPath, dest_root: &StdPath) ->
 }
 
 async fn resolve_local_storage_root(state: &AppState) -> AppResult<PathBuf> {
-    let local_root = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT setting_content FROM settings WHERE setting_key = 'object_storage_local_root' LIMIT 1",
+    let settings = crate::settings_repository::load(
+        &state.db_pool,
+        &[crate::settings_repository::keys::OBJECT_STORAGE_LOCAL_ROOT],
     )
-    .fetch_optional(&state.db_pool)
-    .await
-    .map_err(|error| AppError::internal(format!("Failed to read storage root setting: {error}")))?
-    .flatten()
-    .unwrap_or_else(|| DEFAULT_LOCAL_STORAGE_ROOT.to_string());
+    .await?;
+    let local_root = settings.string(
+        crate::settings_repository::keys::OBJECT_STORAGE_LOCAL_ROOT,
+        DEFAULT_LOCAL_STORAGE_ROOT,
+    );
 
     let candidate = PathBuf::from(local_root.trim());
     if candidate.is_absolute() {
@@ -962,38 +1284,52 @@ fn copy_dir_recursive(source: &StdPath, target: &StdPath) -> AppResult<u64> {
     Ok(file_count)
 }
 
-fn clear_directory(target: &StdPath) -> AppResult<()> {
-    if !target.exists() {
-        std::fs::create_dir_all(target).map_err(|error| {
-            AppError::internal(format!("Failed to create storage directory: {error}"))
+fn replace_directory_atomically(source: &StdPath, target: &StdPath) -> AppResult<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| AppError::Unprocessable("存储目录缺少有效父目录".to_string()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| AppError::internal(format!("Failed to create storage parent: {error}")))?;
+
+    let staged = parent.join(format!(".nehex-restore-staged-{}", random_hex(8)));
+    let rollback = parent.join(format!(".nehex-restore-rollback-{}", random_hex(8)));
+    copy_dir_recursive(source, &staged)?;
+
+    let had_target = target.exists();
+    if had_target {
+        std::fs::rename(target, &rollback).map_err(|error| {
+            let _ = std::fs::remove_dir_all(&staged);
+            AppError::internal(format!("Failed to stage existing storage: {error}"))
         })?;
-        return Ok(());
     }
-
-    for entry in std::fs::read_dir(target).map_err(|error| {
-        AppError::internal(format!("Failed to list directory for clear: {error}"))
-    })? {
-        let entry = entry
-            .map_err(|error| AppError::internal(format!("Failed to read clear entry: {error}")))?;
-        let path = entry.path();
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path).map_err(|error| {
-                AppError::internal(format!("Failed to remove directory: {error}"))
-            })?;
-        } else {
-            std::fs::remove_file(&path)
-                .map_err(|error| AppError::internal(format!("Failed to remove file: {error}")))?;
+    if let Err(error) = std::fs::rename(&staged, target) {
+        if had_target {
+            let _ = std::fs::rename(&rollback, target);
         }
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(AppError::internal(format!(
+            "Failed to activate restored storage: {error}"
+        )));
     }
-
+    if had_target {
+        std::fs::remove_dir_all(&rollback).map_err(|error| {
+            AppError::internal(format!(
+                "Failed to remove storage rollback directory: {error}"
+            ))
+        })?;
+    }
     Ok(())
+}
+
+fn truncate_error_message(value: &str) -> String {
+    value.chars().take(2000).collect()
 }
 
 fn is_unsafe_storage_target(target_root: &StdPath, state: &AppState) -> bool {
     let normalized = normalize_path_for_compare(target_root);
     let project_root = normalize_path_for_compare(&state.paths.project_root);
 
-    if normalized == PathBuf::from("/") || normalized == project_root {
+    if normalized == *"/" || normalized == project_root {
         return true;
     }
 
@@ -1070,6 +1406,71 @@ fn backup_tmp_root(state: &AppState) -> PathBuf {
     backup_root(state).join(BACKUP_TMP_DIR)
 }
 
+fn backup_tmp_upload_path() -> PathBuf {
+    std::env::temp_dir().join(format!("nehex-backup-upload-{}", uuid::Uuid::new_v4()))
+}
+
+fn checksum_path(backup_path: &StdPath) -> PathBuf {
+    PathBuf::from(format!("{}.sha256", backup_path.to_string_lossy()))
+}
+
+async fn calculate_file_sha256(path: &StdPath) -> AppResult<String> {
+    let mut file = tokio::fs::File::open(path).await.map_err(|error| {
+        AppError::internal(format!("Failed to open backup for checksum: {error}"))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let count = file.read(&mut buffer).await.map_err(|error| {
+            AppError::internal(format!("Failed to read backup for checksum: {error}"))
+        })?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+async fn write_backup_checksum(path: &StdPath) -> AppResult<()> {
+    let digest = calculate_file_sha256(path).await?;
+    write_checksum_sidecar(path, &digest).await
+}
+
+async fn write_checksum_sidecar(path: &StdPath, digest: &str) -> AppResult<()> {
+    tokio::fs::write(checksum_path(path), format!("{}\n", digest.trim()))
+        .await
+        .map_err(|error| AppError::internal(format!("Failed to write backup checksum: {error}")))
+}
+
+async fn read_checksum_sidecar(path: &StdPath) -> AppResult<String> {
+    let value = tokio::fs::read_to_string(checksum_path(path))
+        .await
+        .map_err(|error| AppError::internal(format!("Failed to read backup checksum: {error}")))?;
+    let value = value.trim().to_lowercase();
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AppError::Unprocessable("备份校验文件格式无效".to_string()));
+    }
+    Ok(value)
+}
+
+async fn verify_backup_checksum(path: &StdPath) -> AppResult<()> {
+    let expected = match read_checksum_sidecar(path).await {
+        Ok(value) => value,
+        Err(_) => {
+            write_backup_checksum(path).await?;
+            read_checksum_sidecar(path).await?
+        }
+    };
+    let actual = calculate_file_sha256(path).await?;
+    if actual != expected {
+        return Err(AppError::Unprocessable(
+            "备份文件 SHA-256 校验失败".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_boolean_text(value: &str) -> bool {
     matches!(
         value.trim().to_lowercase().as_str(),
@@ -1122,7 +1523,10 @@ fn system_time_to_naive_datetime(value: SystemTime) -> NaiveDateTime {
 mod tests {
     use std::path::Path;
 
-    use super::sanitize_archive_path;
+    use super::{
+        is_valid_backup_filename, normalize_backup_filename, sanitize_archive_path,
+        validate_uploaded_backup_file_name,
+    };
 
     #[test]
     fn archive_paths_reject_traversal_and_excessive_depth() {
@@ -1138,5 +1542,22 @@ mod tests {
     fn archive_paths_reject_overlong_components() {
         let component = "a".repeat(256);
         assert!(sanitize_archive_path(Path::new(&format!("snapshot/{component}"))).is_err());
+    }
+
+    #[test]
+    fn backup_filename_allowlist_rejects_paths_and_wrong_extensions() {
+        let valid = "nehex-backup-20260722-120000-a1b2c3.tar.gz";
+        assert!(is_valid_backup_filename(valid));
+        assert_eq!(normalize_backup_filename(valid).unwrap(), valid);
+        for invalid in [
+            "../nehex-backup-20260722-120000-a1b2c3.tar.gz",
+            "nehex-backup-20260722-120000-a1b2c3.tar.gz/extra",
+            "backup.tar.gz",
+            "nehex-backup-20260722-120000-a1b2c3.zip",
+        ] {
+            assert!(normalize_backup_filename(invalid).is_err());
+        }
+        assert!(validate_uploaded_backup_file_name("import.TAR.GZ").is_ok());
+        assert!(validate_uploaded_backup_file_name("import.zip").is_err());
     }
 }

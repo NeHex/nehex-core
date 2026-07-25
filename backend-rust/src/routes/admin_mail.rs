@@ -25,38 +25,49 @@ use sqlx::Row;
 use tracing::warn;
 
 use crate::{
+    api_response::Pagination,
+    background_job_service,
     error::{AppError, AppResult},
     routes::comment_targets,
+    settings_repository::{self, keys},
     state::AppState,
+    text::{normalize_optional_text, normalize_required_text},
 };
 
 use super::admin_auth;
 
 const MAIL_STATUS_FILTERS: &[&str] = &["all", "success", "failed"];
 const MAIL_SMTP_SECURITY_VALUES: &[&str] = &["none", "starttls", "ssl"];
-const SITE_TITLE_SETTING_KEY: &str = "site_title";
-const SITE_URL_SETTING_KEY: &str = "site_url";
+const SITE_TITLE_SETTING_KEY: &str = keys::SITE_TITLE.as_str();
+const SITE_URL_SETTING_KEY: &str = keys::SITE_URL.as_str();
+const SITE_LANGUAGE_SETTING_KEY: &str = keys::SITE_LANGUAGE.as_str();
 
-const MAIL_SETTING_SMTP_HOST: &str = "mail_smtp_host";
-const MAIL_SETTING_SMTP_PORT: &str = "mail_smtp_port";
-const MAIL_SETTING_SMTP_SECURITY: &str = "mail_smtp_security";
-const MAIL_SETTING_SMTP_USERNAME: &str = "mail_smtp_username";
-const MAIL_SETTING_SMTP_PASSWORD: &str = "mail_smtp_password";
-const MAIL_SETTING_SMTP_FROM_EMAIL: &str = "mail_smtp_from_email";
-const MAIL_SETTING_SMTP_FROM_NAME: &str = "mail_smtp_from_name";
-const MAIL_SETTING_SMTP_TIMEOUT_SECONDS: &str = "mail_smtp_timeout_seconds";
-const MAIL_SETTING_NOTIFY_ADMIN_EMAIL: &str = "mail_notify_admin_email";
-const MAIL_SETTING_NOTIFY_NEW_COMMENT_ENABLED: &str = "mail_notify_new_comment_enabled";
-const MAIL_SETTING_NOTIFY_REPLY_ENABLED: &str = "mail_notify_reply_enabled";
-const MAIL_SETTING_REPLY_SUBJECT_TEMPLATE: &str = "mail_reply_subject_template";
-const MAIL_SETTING_REPLY_BODY_TEMPLATE: &str = "mail_reply_body_template";
-const MAIL_SETTING_NEW_COMMENT_SUBJECT_TEMPLATE: &str = "mail_new_comment_subject_template";
-const MAIL_SETTING_NEW_COMMENT_BODY_TEMPLATE: &str = "mail_new_comment_body_template";
+const MAIL_SETTING_SMTP_HOST: &str = keys::MAIL_SMTP_HOST.as_str();
+const MAIL_SETTING_SMTP_PORT: &str = keys::MAIL_SMTP_PORT.as_str();
+const MAIL_SETTING_SMTP_SECURITY: &str = keys::MAIL_SMTP_SECURITY.as_str();
+const MAIL_SETTING_SMTP_USERNAME: &str = keys::MAIL_SMTP_USERNAME.as_str();
+const MAIL_SETTING_SMTP_PASSWORD: &str = keys::MAIL_SMTP_PASSWORD.as_str();
+const MAIL_SETTING_SMTP_FROM_EMAIL: &str = keys::MAIL_SMTP_FROM_EMAIL.as_str();
+const MAIL_SETTING_SMTP_FROM_NAME: &str = keys::MAIL_SMTP_FROM_NAME.as_str();
+const MAIL_SETTING_SMTP_TIMEOUT_SECONDS: &str = keys::MAIL_SMTP_TIMEOUT_SECONDS.as_str();
+const MAIL_SETTING_NOTIFY_ADMIN_EMAIL: &str = keys::MAIL_NOTIFY_ADMIN_EMAIL.as_str();
+const MAIL_SETTING_NOTIFY_NEW_COMMENT_ENABLED: &str =
+    keys::MAIL_NOTIFY_NEW_COMMENT_ENABLED.as_str();
+const MAIL_SETTING_NOTIFY_REPLY_ENABLED: &str = keys::MAIL_NOTIFY_REPLY_ENABLED.as_str();
+const MAIL_SETTING_REPLY_SUBJECT_TEMPLATE: &str = keys::MAIL_REPLY_SUBJECT_TEMPLATE.as_str();
+const MAIL_SETTING_REPLY_BODY_TEMPLATE: &str = keys::MAIL_REPLY_BODY_TEMPLATE.as_str();
+const MAIL_SETTING_NEW_COMMENT_SUBJECT_TEMPLATE: &str =
+    keys::MAIL_NEW_COMMENT_SUBJECT_TEMPLATE.as_str();
+const MAIL_SETTING_NEW_COMMENT_BODY_TEMPLATE: &str = keys::MAIL_NEW_COMMENT_BODY_TEMPLATE.as_str();
 
 const DEFAULT_REPLY_SUBJECT_TEMPLATE: &str = "[{{site_title}}] 你的评论有新回复";
 const DEFAULT_REPLY_BODY_TEMPLATE: &str = "你好，{{parent_nickname}}：\n\n你在 {{site_title}} 的评论收到了新回复。\n\n原评论内容：\n{{parent_content}}\n\n回复者：{{reply_nickname}}\n回复内容：\n{{reply_content}}\n\n评论位置：{{target_type}} #{{target_id}}\n直达链接：{{comment_url}}\n回复时间：{{reply_time}}\n";
 const DEFAULT_NEW_COMMENT_SUBJECT_TEMPLATE: &str = "[{{site_title}}] 收到新评论提醒";
 const DEFAULT_NEW_COMMENT_BODY_TEMPLATE: &str = "{{site_title}} 收到了一条新评论。\n\n评论者：{{comment_nickname}}\n评论者邮箱：{{comment_email}}\n评论位置：{{target_type}} #{{target_id}}\n直达链接：{{comment_url}}\n评论时间：{{comment_time}}\n\n评论内容：\n{{comment_content}}\n";
+const DEFAULT_REPLY_SUBJECT_TEMPLATE_EN: &str = "[{{site_title}}] New reply to your comment";
+const DEFAULT_REPLY_BODY_TEMPLATE_EN: &str = "Hello {{parent_nickname}},\n\nYour comment on {{site_title}} received a new reply.\n\nOriginal comment:\n{{parent_content}}\n\nReply from: {{reply_nickname}}\nReply:\n{{reply_content}}\n\nLocation: {{target_type}} #{{target_id}}\nDirect link: {{comment_url}}\nReply time: {{reply_time}}\n";
+const DEFAULT_NEW_COMMENT_SUBJECT_TEMPLATE_EN: &str = "[{{site_title}}] New comment received";
+const DEFAULT_NEW_COMMENT_BODY_TEMPLATE_EN: &str = "{{site_title}} received a new comment.\n\nAuthor: {{comment_nickname}}\nEmail: {{comment_email}}\nLocation: {{target_type}} #{{target_id}}\nDirect link: {{comment_url}}\nComment time: {{comment_time}}\n\nComment:\n{{comment_content}}\n";
 
 static TEMPLATE_VAR_PATTERN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}").expect("template variable regex should compile")
@@ -79,14 +90,6 @@ pub struct AdminActionResponse {
 }
 
 #[derive(Serialize)]
-struct AdminPagination {
-    page: i64,
-    size: i64,
-    total: i64,
-    total_pages: i64,
-}
-
-#[derive(Serialize)]
 struct AdminMailLogItem {
     id: i64,
     category: String,
@@ -104,7 +107,7 @@ struct AdminMailLogItem {
 #[derive(Serialize)]
 pub struct AdminMailLogListResponse {
     data: Vec<AdminMailLogItem>,
-    pagination: AdminPagination,
+    pagination: Pagination,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +159,7 @@ struct MailNotificationSettings {
     new_comment_body_template: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct MailNoticeCommentContext {
     pub id: i64,
     pub parent_id: i64,
@@ -167,10 +171,31 @@ pub(crate) struct MailNoticeCommentContext {
     pub create_time: NaiveDateTime,
 }
 
-pub(crate) fn spawn_comment_notification_mails(state: AppState, comment: MailNoticeCommentContext) {
-    tokio::spawn(async move {
-        send_comment_notification_mails_best_effort(&state, &comment).await;
-    });
+pub(crate) async fn spawn_comment_notification_mails(
+    state: &AppState,
+    comment: MailNoticeCommentContext,
+) {
+    let comment_id = comment.id;
+    let result = background_job_service::spawn(
+        state,
+        "mail.comment_notification",
+        "system",
+        background_job_service::JobOptions {
+            max_attempts: 1,
+            dedupe_key: Some(format!("comment-mail:{comment_id}")),
+        },
+        move |state| {
+            let comment = comment.clone();
+            Box::pin(async move {
+                send_comment_notification_mails_best_effort(&state, &comment).await;
+                Ok(serde_json::json!({ "comment_id": comment_id }))
+            })
+        },
+    )
+    .await;
+    if let Err(error) = result {
+        warn!("Failed to create comment mail notification job: {error}");
+    }
 }
 
 pub(crate) fn invalidate_mail_settings_cache() {
@@ -197,7 +222,7 @@ pub async fn admin_test_mail_smtp(
     headers: HeaderMap,
     Json(payload): Json<AdminMailSmtpTestRequest>,
 ) -> AppResult<Json<AdminActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let recipient = normalize_required_text(payload.test_email.clone(), "test_email")?;
     let smtp = build_runtime_smtp_config(&payload)?;
@@ -223,14 +248,7 @@ pub async fn admin_test_mail_smtp(
         Ok(_) => {
             persist_mail_log(
                 &state,
-                "smtp_test",
-                "smtp_test",
-                &recipient,
-                &subject,
-                &body,
-                "success",
-                None,
-                None,
+                MailLogEntry::new("smtp_test", "smtp_test", &recipient, &subject, &body, None),
             )
             .await;
             Ok(Json(AdminActionResponse {
@@ -241,14 +259,8 @@ pub async fn admin_test_mail_smtp(
         Err(error_message) => {
             persist_mail_log(
                 &state,
-                "smtp_test",
-                "smtp_test",
-                &recipient,
-                &subject,
-                &body,
-                "failed",
-                Some(&error_message),
-                None,
+                MailLogEntry::new("smtp_test", "smtp_test", &recipient, &subject, &body, None)
+                    .failed(error_message.clone()),
             )
             .await;
             Err(AppError::Unprocessable(format!(
@@ -264,7 +276,7 @@ pub async fn admin_list_mail_logs(
     headers: HeaderMap,
     Query(query): Query<AdminMailLogListQuery>,
 ) -> AppResult<Json<AdminMailLogListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let status = normalize_optional_text(query.status)
         .unwrap_or_else(|| "all".to_string())
@@ -296,12 +308,7 @@ pub async fn admin_list_mail_logs(
     if total <= 0 {
         return Ok(Json(AdminMailLogListResponse {
             data: Vec::new(),
-            pagination: AdminPagination {
-                page: requested_page,
-                size,
-                total: 0,
-                total_pages: 0,
-            },
+            pagination: Pagination::new(requested_page, size, 0),
         }));
     }
 
@@ -397,12 +404,7 @@ pub async fn admin_list_mail_logs(
 
     Ok(Json(AdminMailLogListResponse {
         data,
-        pagination: AdminPagination {
-            page,
-            size,
-            total,
-            total_pages,
-        },
+        pagination: Pagination::new(page, size, total),
     }))
 }
 
@@ -462,12 +464,14 @@ pub(crate) async fn send_comment_notification_mails_best_effort(
         send_and_record_comment_notice(
             state,
             &settings.smtp,
-            "new_comment_notice",
-            "new_comment",
-            &settings.notify_admin_email,
-            &subject,
-            &body,
-            Some(comment.id),
+            MailLogEntry::new(
+                "new_comment_notice",
+                "new_comment",
+                &settings.notify_admin_email,
+                &subject,
+                &body,
+                Some(comment.id),
+            ),
         )
         .await;
     }
@@ -510,12 +514,14 @@ pub(crate) async fn send_comment_notification_mails_best_effort(
     send_and_record_comment_notice(
         state,
         &settings.smtp,
-        "reply_notice",
-        "reply",
-        &recipient,
-        &subject,
-        &body,
-        Some(comment.id),
+        MailLogEntry::new(
+            "reply_notice",
+            "reply",
+            &recipient,
+            &subject,
+            &body,
+            Some(comment.id),
+        ),
     )
     .await;
 }
@@ -630,18 +636,49 @@ async fn send_smtp_mail_async(
         .map_err(|error| format!("SMTP task join failed: {error}"))?
 }
 
-async fn persist_mail_log(
-    state: &AppState,
-    category: &str,
-    template_key: &str,
-    to_email: &str,
-    subject: &str,
-    body: &str,
-    status: &str,
-    error_message: Option<&str>,
+struct MailLogEntry {
+    category: String,
+    template_key: String,
+    to_email: String,
+    subject: String,
+    body: String,
+    status: &'static str,
+    error_message: Option<String>,
     trigger_comment_id: Option<i64>,
-) {
-    let normalized_error = error_message
+}
+
+impl MailLogEntry {
+    fn new(
+        category: &str,
+        template_key: &str,
+        to_email: &str,
+        subject: &str,
+        body: &str,
+        trigger_comment_id: Option<i64>,
+    ) -> Self {
+        Self {
+            category: category.to_string(),
+            template_key: template_key.to_string(),
+            to_email: to_email.to_string(),
+            subject: subject.to_string(),
+            body: body.to_string(),
+            status: "success",
+            error_message: None,
+            trigger_comment_id,
+        }
+    }
+
+    fn failed(mut self, error_message: String) -> Self {
+        self.status = "failed";
+        self.error_message = Some(error_message);
+        self
+    }
+}
+
+async fn persist_mail_log(state: &AppState, entry: MailLogEntry) {
+    let normalized_error = entry
+        .error_message
+        .as_deref()
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(|value| {
@@ -652,7 +689,7 @@ async fn persist_mail_log(
             }
         });
 
-    let sent_at = if status == "success" {
+    let sent_at = if entry.status == "success" {
         Some(Utc::now().naive_utc())
     } else {
         None
@@ -674,14 +711,14 @@ async fn persist_mail_log(
         VALUES ($1, $2, $3, $4, $5, $6::mail_log_status, $7, $8, $9)
         "#,
     )
-    .bind(category)
-    .bind(template_key)
-    .bind(to_email)
-    .bind(subject)
-    .bind(body)
-    .bind(status)
+    .bind(entry.category)
+    .bind(entry.template_key)
+    .bind(entry.to_email)
+    .bind(entry.subject)
+    .bind(entry.body)
+    .bind(entry.status)
     .bind(normalized_error)
-    .bind(trigger_comment_id)
+    .bind(entry.trigger_comment_id)
     .bind(sent_at)
     .execute(&state.db_pool)
     .await;
@@ -694,104 +731,88 @@ async fn persist_mail_log(
 async fn send_and_record_comment_notice(
     state: &AppState,
     smtp: &SmtpRuntimeConfig,
-    category: &str,
-    template_key: &str,
-    to_email: &str,
-    subject: &str,
-    body: &str,
-    trigger_comment_id: Option<i64>,
+    entry: MailLogEntry,
 ) {
     match send_smtp_mail_async(
         smtp.clone(),
-        to_email.to_string(),
-        subject.to_string(),
-        body.to_string(),
+        entry.to_email.clone(),
+        entry.subject.clone(),
+        entry.body.clone(),
     )
     .await
     {
         Ok(_) => {
-            persist_mail_log(
-                state,
-                category,
-                template_key,
-                to_email,
-                subject,
-                body,
-                "success",
-                None,
-                trigger_comment_id,
-            )
-            .await;
+            persist_mail_log(state, entry).await;
         }
         Err(error_message) => {
-            persist_mail_log(
-                state,
-                category,
-                template_key,
-                to_email,
-                subject,
-                body,
-                "failed",
-                Some(&error_message),
-                trigger_comment_id,
-            )
-            .await;
+            persist_mail_log(state, entry.failed(error_message)).await;
         }
     }
 }
 
 async fn load_mail_notification_settings(state: &AppState) -> AppResult<MailNotificationSettings> {
     let now = Instant::now();
-    if let Ok(guard) = MAIL_NOTIFICATION_SETTINGS_CACHE.read() {
-        if let Some(entry) = guard.as_ref() {
-            if entry.expires_at > now {
-                return Ok(entry.value.clone());
-            }
-        }
+    if let Ok(guard) = MAIL_NOTIFICATION_SETTINGS_CACHE.read()
+        && let Some(entry) = guard.as_ref()
+        && entry.expires_at > now
+    {
+        return Ok(entry.value.clone());
     }
 
-    let keys = vec![
-        SITE_TITLE_SETTING_KEY,
-        SITE_URL_SETTING_KEY,
-        MAIL_SETTING_SMTP_HOST,
-        MAIL_SETTING_SMTP_PORT,
-        MAIL_SETTING_SMTP_SECURITY,
-        MAIL_SETTING_SMTP_USERNAME,
-        MAIL_SETTING_SMTP_PASSWORD,
-        MAIL_SETTING_SMTP_FROM_EMAIL,
-        MAIL_SETTING_SMTP_FROM_NAME,
-        MAIL_SETTING_SMTP_TIMEOUT_SECONDS,
-        MAIL_SETTING_NOTIFY_ADMIN_EMAIL,
-        MAIL_SETTING_NOTIFY_NEW_COMMENT_ENABLED,
-        MAIL_SETTING_NOTIFY_REPLY_ENABLED,
-        MAIL_SETTING_REPLY_SUBJECT_TEMPLATE,
-        MAIL_SETTING_REPLY_BODY_TEMPLATE,
-        MAIL_SETTING_NEW_COMMENT_SUBJECT_TEMPLATE,
-        MAIL_SETTING_NEW_COMMENT_BODY_TEMPLATE,
-    ];
-
-    let rows = sqlx::query(
-        "SELECT setting_key, setting_content FROM settings WHERE setting_key = ANY($1)",
+    let setting_map = settings_repository::load(
+        &state.db_pool,
+        &[
+            keys::SITE_TITLE,
+            keys::SITE_URL,
+            keys::SITE_LANGUAGE,
+            keys::MAIL_SMTP_HOST,
+            keys::MAIL_SMTP_PORT,
+            keys::MAIL_SMTP_SECURITY,
+            keys::MAIL_SMTP_USERNAME,
+            keys::MAIL_SMTP_PASSWORD,
+            keys::MAIL_SMTP_FROM_EMAIL,
+            keys::MAIL_SMTP_FROM_NAME,
+            keys::MAIL_SMTP_TIMEOUT_SECONDS,
+            keys::MAIL_NOTIFY_ADMIN_EMAIL,
+            keys::MAIL_NOTIFY_NEW_COMMENT_ENABLED,
+            keys::MAIL_NOTIFY_REPLY_ENABLED,
+            keys::MAIL_REPLY_SUBJECT_TEMPLATE,
+            keys::MAIL_REPLY_BODY_TEMPLATE,
+            keys::MAIL_NEW_COMMENT_SUBJECT_TEMPLATE,
+            keys::MAIL_NEW_COMMENT_BODY_TEMPLATE,
+        ],
     )
-    .bind(keys)
-    .fetch_all(&state.db_pool)
-    .await
-    .map_err(|error| AppError::internal(format!("Failed to load mail settings: {error}")))?;
-
-    let mut setting_map = HashMap::<String, String>::new();
-    for row in rows {
-        let key = row.try_get::<String, _>("setting_key").unwrap_or_default();
-        let value = row
-            .try_get::<Option<String>, _>("setting_content")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        setting_map.insert(key, value);
-    }
+    .await?
+    .content_map();
 
     let smtp = build_runtime_smtp_config_from_settings(&setting_map);
     let site_title = normalize_optional_text(setting_map.get(SITE_TITLE_SETTING_KEY).cloned())
         .unwrap_or_else(|| "NeHex".to_string());
+    let locale = crate::i18n::Locale::from_setting(
+        setting_map
+            .get(SITE_LANGUAGE_SETTING_KEY)
+            .map(String::as_str)
+            .unwrap_or("zh-CN"),
+    );
+    let (
+        default_reply_subject,
+        default_reply_body,
+        default_new_comment_subject,
+        default_new_comment_body,
+    ) = match locale {
+        crate::i18n::Locale::En => (
+            DEFAULT_REPLY_SUBJECT_TEMPLATE_EN,
+            DEFAULT_REPLY_BODY_TEMPLATE_EN,
+            DEFAULT_NEW_COMMENT_SUBJECT_TEMPLATE_EN,
+            DEFAULT_NEW_COMMENT_BODY_TEMPLATE_EN,
+        ),
+        crate::i18n::Locale::ZhCn => (
+            DEFAULT_REPLY_SUBJECT_TEMPLATE,
+            DEFAULT_REPLY_BODY_TEMPLATE,
+            DEFAULT_NEW_COMMENT_SUBJECT_TEMPLATE,
+            DEFAULT_NEW_COMMENT_BODY_TEMPLATE,
+        ),
+    };
 
     let settings = MailNotificationSettings {
         smtp,
@@ -818,23 +839,23 @@ async fn load_mail_notification_settings(state: &AppState) -> AppResult<MailNoti
                 .get(MAIL_SETTING_REPLY_SUBJECT_TEMPLATE)
                 .cloned(),
         )
-        .unwrap_or_else(|| DEFAULT_REPLY_SUBJECT_TEMPLATE.to_string()),
+        .unwrap_or_else(|| default_reply_subject.to_string()),
         reply_body_template: normalize_optional_text(
             setting_map.get(MAIL_SETTING_REPLY_BODY_TEMPLATE).cloned(),
         )
-        .unwrap_or_else(|| DEFAULT_REPLY_BODY_TEMPLATE.to_string()),
+        .unwrap_or_else(|| default_reply_body.to_string()),
         new_comment_subject_template: normalize_optional_text(
             setting_map
                 .get(MAIL_SETTING_NEW_COMMENT_SUBJECT_TEMPLATE)
                 .cloned(),
         )
-        .unwrap_or_else(|| DEFAULT_NEW_COMMENT_SUBJECT_TEMPLATE.to_string()),
+        .unwrap_or_else(|| default_new_comment_subject.to_string()),
         new_comment_body_template: normalize_optional_text(
             setting_map
                 .get(MAIL_SETTING_NEW_COMMENT_BODY_TEMPLATE)
                 .cloned(),
         )
-        .unwrap_or_else(|| DEFAULT_NEW_COMMENT_BODY_TEMPLATE.to_string()),
+        .unwrap_or_else(|| default_new_comment_body.to_string()),
     };
 
     if let Ok(mut guard) = MAIL_NOTIFICATION_SETTINGS_CACHE.write() {
@@ -1024,21 +1045,4 @@ fn normalize_smtp_security(value: Option<&str>) -> String {
     } else {
         "ssl".to_string()
     }
-}
-
-fn normalize_optional_text(value: Option<String>) -> Option<String> {
-    let normalized = value?.trim().to_string();
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized)
-    }
-}
-
-fn normalize_required_text(value: String, field_name: &str) -> AppResult<String> {
-    let normalized = value.trim().to_string();
-    if normalized.is_empty() {
-        return Err(AppError::Unprocessable(format!("{field_name} is required")));
-    }
-    Ok(normalized)
 }

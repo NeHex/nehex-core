@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend-rust
+      - name: Scan tracked files for secrets
+        run: ./scripts/scan-secrets.sh --history
+      - name: Rust format
+        working-directory: backend-rust
+        run: cargo fmt --all -- --check
+      - name: Rust check
+        working-directory: backend-rust
+        run: cargo check --locked
+      - name: Rust test
+        working-directory: backend-rust
+        run: cargo test --locked
+      - name: Rust Clippy
+        working-directory: backend-rust
+        env:
+          SQLX_OFFLINE: "true"
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  backend-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: nehex_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d nehex_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7.2-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend-rust
+      - name: Install integration clients
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client redis-tools jq
+      - name: Run backend integration test
+        env:
+          INTEGRATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/nehex_test
+          INTEGRATION_REDIS_URL: redis://127.0.0.1:6379/0
+        run: ./scripts/backend-integration.sh
+
+  admin-frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app/nehex-admin
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/nehex-admin/package-lock.json
+      - run: npm ci
+      - run: npm run type-check
+      - run: npm run build

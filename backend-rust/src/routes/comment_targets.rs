@@ -81,7 +81,10 @@ mod tests {
         assert_eq!(build_comment_target_path("article", 7, None), "/article/7");
         assert_eq!(build_comment_target_path("album", 8, None), "/album/8");
         assert_eq!(build_comment_target_path("daily", 9, None), "/daily/9");
-        assert_eq!(build_comment_target_path("project", 10, None), "/project/10");
+        assert_eq!(
+            build_comment_target_path("project", 10, None),
+            "/project/10"
+        );
         assert_eq!(
             build_comment_target_path("friend_page", 0, None),
             "/friends"
@@ -94,8 +97,14 @@ mod tests {
             build_comment_target_path("singlepage", 11, Some(" about/me ")),
             "/about/me"
         );
-        assert_eq!(build_comment_target_path("singlepage", 11, Some("///")), "/page/11");
-        assert_eq!(build_comment_target_path("singlepage", 11, None), "/page/11");
+        assert_eq!(
+            build_comment_target_path("singlepage", 11, Some("///")),
+            "/page/11"
+        );
+        assert_eq!(
+            build_comment_target_path("singlepage", 11, None),
+            "/page/11"
+        );
     }
 
     #[test]

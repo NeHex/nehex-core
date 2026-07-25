@@ -5,6 +5,7 @@ export type FriendApplyStatus = 'pending' | 'approved' | 'rejected' | 'blocked'
 
 export type AdminFriendItem = {
   id: number
+  version: string
   title: string
   description?: string | null
   category: string
@@ -16,6 +17,7 @@ export type AdminFriendItem = {
 
 export type AdminFriendApplyItem = {
   id: number
+  version: string
   site_title: string
   site_url: string
   site_description?: string | null
@@ -29,6 +31,7 @@ export type AdminFriendApplyItem = {
 }
 
 export type AdminFriendUpsertPayload = {
+  expected_version?: string
   title: string
   description?: string | null
   category: string
@@ -38,10 +41,14 @@ export type AdminFriendUpsertPayload = {
 }
 
 export type AdminFriendApplyStatusUpdatePayload = {
+  expected_version?: string
   status: FriendApplyStatus
   create_friend?: boolean
   friend_category?: string | null
 }
+
+const friendVersions = new Map<number, string>()
+const friendApplyVersions = new Map<number, string>()
 
 export type FriendExchangeInfo = {
   site_title: string
@@ -89,6 +96,7 @@ function normalizeAdminFriendItem(raw: Partial<AdminFriendItem>): AdminFriendIte
 
   return {
     id,
+    version: String(raw.version || ''),
     title,
     description: raw.description || null,
     category,
@@ -111,9 +119,13 @@ export async function fetchAdminFriends(keyword = ''): Promise<AdminFriendItem[]
     throw new Error('Unexpected friend list response format')
   }
 
-  return payload.data
+  const items = payload.data
     .map((item) => normalizeAdminFriendItem(item))
     .filter((item): item is AdminFriendItem => item !== null)
+  for (const item of items) {
+    if (item.id && item.version) friendVersions.set(item.id, item.version)
+  }
+  return items
 }
 
 export async function createAdminFriend(
@@ -132,6 +144,7 @@ export async function createAdminFriend(
   if (!result?.data) {
     throw new Error('Unexpected create friend response format')
   }
+  if (result.data.id && result.data.version) friendVersions.set(result.data.id, result.data.version)
   return result.data
 }
 
@@ -141,13 +154,17 @@ export async function updateAdminFriend(
 ): Promise<AdminFriendItem> {
   const response = await adminFetch(`/admin-api/friends/${friendId}`, {
     method: 'PUT',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...payload,
+      expected_version: payload.expected_version || friendVersions.get(friendId),
+    }),
   })
 
   const result = await parseJson<AdminFriendDetailResponse>(response)
   if (!result?.data) {
     throw new Error('Unexpected update friend response format')
   }
+  if (result.data.id && result.data.version) friendVersions.set(result.data.id, result.data.version)
   return result.data
 }
 
@@ -155,6 +172,7 @@ export async function deleteAdminFriend(friendId: number): Promise<void> {
   await adminFetch(`/admin-api/friends/${friendId}`, {
     method: 'DELETE',
   })
+  friendVersions.delete(friendId)
 }
 
 export async function fetchAdminFriendApplies(
@@ -183,6 +201,9 @@ export async function fetchAdminFriendApplies(
   if (!Array.isArray(payload?.data)) {
     throw new Error('Unexpected friend apply list response format')
   }
+  for (const item of payload.data) {
+    if (item.id && item.version) friendApplyVersions.set(item.id, item.version)
+  }
   return payload.data
 }
 
@@ -192,12 +213,18 @@ export async function updateAdminFriendApplyStatus(
 ): Promise<AdminFriendApplyItem> {
   const response = await adminFetch(`/admin-api/friend-applies/${applyId}/status`, {
     method: 'PUT',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...payload,
+      expected_version: payload.expected_version || friendApplyVersions.get(applyId),
+    }),
   })
 
   const result = await parseJson<AdminFriendApplyDetailResponse>(response)
   if (!result?.data) {
     throw new Error('Unexpected friend apply update response format')
+  }
+  if (result.data.id && result.data.version) {
+    friendApplyVersions.set(result.data.id, result.data.version)
   }
   return result.data
 }

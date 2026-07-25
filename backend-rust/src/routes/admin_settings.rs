@@ -14,6 +14,7 @@ use url::Url;
 use crate::{
     error::{AppError, AppResult},
     state::AppState,
+    text::normalize_optional_owned_text,
 };
 
 use super::{admin_auth, admin_mail, sync_api};
@@ -193,8 +194,11 @@ pub async fn admin_list_settings(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminSettingListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
-    let data = list_admin_settings(&state).await?;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
+    let mut data = list_admin_settings(&state).await?;
+    if principal.role != "super_admin" {
+        data.retain(|item| !is_secret_setting_key(&item.setting_key));
+    }
     Ok(Json(AdminSettingListResponse { data }))
 }
 
@@ -203,7 +207,7 @@ pub async fn admin_get_site_owner_profile(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminSiteOwnerProfileResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let data = load_admin_site_owner_profile(&state).await?;
     Ok(Json(AdminSiteOwnerProfileResponse { data }))
 }
@@ -214,7 +218,7 @@ pub async fn admin_update_settings(
     headers: HeaderMap,
     Json(payload): Json<AdminSettingsUpdateRequest>,
 ) -> AppResult<Json<AdminSettingListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     if payload.items.is_empty() {
         return Err(AppError::Unprocessable("items is required".to_string()));
     }
@@ -291,7 +295,7 @@ pub async fn admin_update_settings(
         let (description, has_description) = match item.description {
             OptionalField::Missing => (None, false),
             OptionalField::Null => (None, true),
-            OptionalField::Value(value) => (normalize_optional_text(value), true),
+            OptionalField::Value(value) => (normalize_optional_owned_text(value), true),
         };
 
         sqlx::query(
@@ -344,7 +348,7 @@ pub async fn admin_update_account_settings(
     headers: HeaderMap,
     Json(payload): Json<AdminAccountSettingsUpdateRequest>,
 ) -> AppResult<Json<AdminSettingListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
 
     let has_account = payload.account.is_some();
     let has_password = payload.new_password.is_some();
@@ -354,13 +358,19 @@ pub async fn admin_update_account_settings(
         ));
     }
 
-    let normalized_account = payload.account.and_then(normalize_optional_text);
-    let normalized_password = payload.new_password.and_then(normalize_optional_text);
+    let normalized_account = payload.account.and_then(normalize_optional_owned_text);
+    let normalized_password = payload.new_password.and_then(normalize_optional_owned_text);
+
+    if normalized_account.is_none() && normalized_password.is_none() {
+        return Err(AppError::Unprocessable(
+            "No non-empty account settings fields to update".to_string(),
+        ));
+    }
 
     if normalized_password.is_some() {
         let confirm_password = payload
             .confirm_password
-            .and_then(normalize_optional_text)
+            .and_then(normalize_optional_owned_text)
             .ok_or_else(|| {
                 AppError::Unprocessable(
                     "confirm_password is required when new_password is provided".to_string(),
@@ -377,7 +387,45 @@ pub async fn admin_update_account_settings(
         AppError::internal(format!("Failed to begin account settings tx: {error}"))
     })?;
 
-    if let Some(account) = normalized_account {
+    let password_hash = normalized_password
+        .as_deref()
+        .map(admin_auth::hash_admin_password_for_setting);
+    let next_account = normalized_account
+        .as_deref()
+        .unwrap_or(principal.account.as_str());
+    let account_update = sqlx::query(
+        r#"
+        UPDATE admin_account
+        SET account = $2,
+            password_hash = COALESCE($3, password_hash),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE account = $1
+        "#,
+    )
+    .bind(&principal.account)
+    .bind(next_account)
+    .bind(password_hash.as_deref())
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| {
+        if error
+            .as_database_error()
+            .and_then(|database_error| database_error.code())
+            .as_deref()
+            == Some("23505")
+        {
+            AppError::Conflict("Admin account already exists".to_string())
+        } else {
+            AppError::internal(format!("Failed to update admin account: {error}"))
+        }
+    })?;
+    if account_update.rows_affected() == 0 {
+        return Err(AppError::Conflict(
+            "Authenticated admin account no longer exists".to_string(),
+        ));
+    }
+
+    if let Some(account) = normalized_account.as_deref() {
         sqlx::query(
             r#"
             INSERT INTO settings (setting_key, setting_type, setting_content, description)
@@ -395,8 +443,7 @@ pub async fn admin_update_account_settings(
         .map_err(|error| AppError::internal(format!("Failed to update user_account: {error}")))?;
     }
 
-    if let Some(password) = normalized_password {
-        let hashed = admin_auth::hash_admin_password_for_setting(&password);
+    if let Some(hashed) = password_hash {
         sqlx::query(
             r#"
             INSERT INTO settings (setting_key, setting_type, setting_content, description)
@@ -419,6 +466,15 @@ pub async fn admin_update_account_settings(
     tx.commit().await.map_err(|error| {
         AppError::internal(format!("Failed to commit account settings tx: {error}"))
     })?;
+    state
+        .security_store
+        .bump_account_version(&principal.account)
+        .await?;
+    if let Some(account) = normalized_account.as_deref()
+        && account != principal.account
+    {
+        state.security_store.bump_account_version(account).await?;
+    }
     invalidate_settings_cache(&state).await;
     admin_mail::invalidate_mail_settings_cache();
     sync_api::record_content_change_best_effort(&state, "setting", "update", Vec::<i64>::new())
@@ -434,7 +490,7 @@ pub async fn admin_test_kuma_api_url(
     headers: HeaderMap,
     Json(payload): Json<AdminKumaApiTestRequest>,
 ) -> AppResult<Json<AdminKumaApiTestResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let normalized_url = normalize_kuma_api_url(payload.url)?;
 
     let mut client_builder =
@@ -496,7 +552,7 @@ pub async fn admin_get_kuma_movie(
     headers: HeaderMap,
     Path((provider_raw, movie_id_raw)): Path<(String, String)>,
 ) -> AppResult<Json<AdminKumaMovieResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     let provider = normalize_kuma_movie_provider(provider_raw)?;
     let movie_id = normalize_kuma_movie_id(movie_id_raw)?;
     let kuma_api_url = load_kuma_api_url_from_settings(&state).await?;
@@ -515,7 +571,7 @@ pub async fn admin_list_kuma_movies(
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Json<AdminKumaMovieListResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     ensure_kuma_movie_table(&state).await?;
 
     let rows = sqlx::query_as::<_, AdminKumaMovieCard>(
@@ -550,7 +606,7 @@ pub async fn admin_create_kuma_movie(
     headers: HeaderMap,
     Json(payload): Json<AdminKumaMovieCreateRequest>,
 ) -> AppResult<Json<AdminKumaMovieDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     ensure_kuma_movie_table(&state).await?;
 
     let provider = normalize_kuma_movie_provider(payload.provider)?;
@@ -667,19 +723,19 @@ pub async fn admin_update_kuma_movie(
     Path(id): Path<i64>,
     Json(payload): Json<AdminKumaMovieUpdateRequest>,
 ) -> AppResult<Json<AdminKumaMovieDetailResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     ensure_kuma_movie_table(&state).await?;
 
     let provider = normalize_kuma_movie_provider(payload.provider)?;
     let movie_id = normalize_kuma_movie_id(payload.movie_id)?;
     let watch_status = normalize_kuma_watch_status(payload.watch_status)?;
-    let title = normalize_optional_text(payload.title)
+    let title = normalize_optional_owned_text(payload.title)
         .ok_or_else(|| AppError::Unprocessable("title 不能为空".to_string()))?;
-    let cover = payload.cover.and_then(normalize_optional_text);
-    let years = payload.years.and_then(normalize_optional_text);
-    let score = payload.score.and_then(normalize_optional_text);
-    let desc = payload.desc.and_then(normalize_optional_text);
-    let url = payload.url.and_then(normalize_optional_text);
+    let cover = payload.cover.and_then(normalize_optional_owned_text);
+    let years = payload.years.and_then(normalize_optional_owned_text);
+    let score = payload.score.and_then(normalize_optional_owned_text);
+    let desc = payload.desc.and_then(normalize_optional_owned_text);
+    let url = payload.url.and_then(normalize_optional_owned_text);
 
     let duplicate_id = sqlx::query_scalar::<_, i64>(
         "SELECT id::bigint FROM kuma_movie WHERE provider = $1 AND movie_id = $2 AND id <> $3 LIMIT 1",
@@ -753,7 +809,7 @@ pub async fn admin_delete_kuma_movie(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> AppResult<Json<AdminKumaMovieActionResponse>> {
-    let _principal = admin_auth::require_admin_principal(&state, &method, &headers)?;
+    let _principal = admin_auth::require_admin_principal(&state, &method, &headers).await?;
     ensure_kuma_movie_table(&state).await?;
 
     let result = sqlx::query("DELETE FROM kuma_movie WHERE id = $1")
@@ -818,6 +874,14 @@ async fn list_admin_settings(state: &AppState) -> AppResult<Vec<SettingItem>> {
     }
 
     Ok(items)
+}
+
+fn is_secret_setting_key(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase();
+    normalized.contains("password")
+        || normalized.contains("secret")
+        || normalized.contains("access_key")
+        || normalized.ends_with("_token")
 }
 
 async fn load_admin_site_owner_profile(state: &AppState) -> AppResult<AdminSiteOwnerProfileData> {
@@ -1162,15 +1226,6 @@ async fn request_kuma_movie_item(
         .clone();
 
     parse_kuma_movie_payload(source)
-}
-
-fn normalize_optional_text(value: String) -> Option<String> {
-    let normalized = value.trim().to_string();
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized)
-    }
 }
 
 fn value_to_string(value: Value) -> String {

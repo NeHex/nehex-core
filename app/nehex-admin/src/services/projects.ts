@@ -2,6 +2,7 @@ import { adminFetch } from '@/services/admin-api'
 
 export type ProjectItem = {
   id: number
+  version: string
   title: string
   cover?: string | null
   category?: string | null
@@ -25,6 +26,7 @@ type ProjectDetailResponse = {
 }
 
 export type ProjectUpsertPayload = {
+  expected_version?: string
   title: string
   cover?: string | null
   category?: string | null
@@ -35,6 +37,12 @@ export type ProjectUpsertPayload = {
   github_url?: string | null
   sort: number
   status: number
+}
+
+const projectVersions = new Map<number, string>()
+const rememberProject = (item: ProjectItem) => {
+  if (item?.id && item.version) projectVersions.set(item.id, item.version)
+  return item
 }
 
 async function parseJson<T>(response: Response): Promise<T> {
@@ -51,6 +59,7 @@ export async function fetchProjects(): Promise<ProjectItem[]> {
     throw new Error('Unexpected projects response format')
   }
 
+  payload.data.forEach(rememberProject)
   return payload.data
 }
 
@@ -64,7 +73,7 @@ export async function fetchProjectById(projectId: number): Promise<ProjectItem> 
     throw new Error('Unexpected project detail response format')
   }
 
-  return payload.data
+  return rememberProject(payload.data)
 }
 
 export async function createProject(payload: ProjectUpsertPayload): Promise<ProjectItem> {
@@ -77,20 +86,20 @@ export async function createProject(payload: ProjectUpsertPayload): Promise<Proj
   if (!result?.data) {
     throw new Error('Unexpected create project response format')
   }
-  return result.data
+  return rememberProject(result.data)
 }
 
 export async function updateProject(projectId: number, payload: ProjectUpsertPayload): Promise<ProjectItem> {
   const response = await adminFetch(`/admin-api/projects/${projectId}`, {
     method: 'PUT',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, expected_version: payload.expected_version || projectVersions.get(projectId) }),
   })
 
   const result = await parseJson<ProjectDetailResponse>(response)
   if (!result?.data) {
     throw new Error('Unexpected update project response format')
   }
-  return result.data
+  return rememberProject(result.data)
 }
 
 export async function deleteProject(projectId: number): Promise<void> {

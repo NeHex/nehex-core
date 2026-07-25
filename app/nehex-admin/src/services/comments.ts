@@ -2,6 +2,7 @@ import { adminFetch } from '@/services/admin-api'
 
 export type AdminCommentItem = {
   id: number
+  version: string
   parent_id: number
   target_type: string
   target_id: number
@@ -38,11 +39,19 @@ export type AdminCommentListResult = {
 }
 
 export type AdminCommentUpdatePayload = {
+  expected_version?: string
   nickname?: string
   email?: string | null
   website?: string | null
   content?: string
   status?: number
+}
+
+const commentVersions = new Map<number, string>()
+
+function rememberComment(item: AdminCommentItem): AdminCommentItem {
+  if (item?.id && item.version) commentVersions.set(item.id, item.version)
+  return item
 }
 
 async function parseJson<T>(response: Response): Promise<T> {
@@ -81,7 +90,7 @@ export async function fetchAdminComments(
     : Math.max(0, Math.ceil(safeTotal / safeSize))
 
   return {
-    items: payload.data,
+    items: payload.data.map(rememberComment),
     pagination: {
       page: safePage,
       size: safeSize,
@@ -95,6 +104,7 @@ export async function deleteAdminComment(commentId: number): Promise<void> {
   await adminFetch(`/admin-api/comments/${commentId}`, {
     method: 'DELETE',
   })
+  commentVersions.delete(commentId)
 }
 
 type AdminCommentDetailResponse = {
@@ -107,11 +117,14 @@ export async function updateAdminComment(
 ): Promise<AdminCommentItem> {
   const response = await adminFetch(`/admin-api/comments/${commentId}`, {
     method: 'PUT',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...payload,
+      expected_version: payload.expected_version || commentVersions.get(commentId),
+    }),
   })
   const result = await parseJson<AdminCommentDetailResponse>(response)
   if (!result?.data) {
     throw new Error('Unexpected update comment response format')
   }
-  return result.data
+  return rememberComment(result.data)
 }
