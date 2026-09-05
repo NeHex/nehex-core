@@ -16,6 +16,23 @@
 5. Deploy the new image and wait for `/health/ready`.
 6. Check `/metrics` with the metrics bearer token and confirm 5xx, DB pool, Redis fallback, WebSocket, and backup counters are normal.
 
+## Authentication And Read Permissions
+
+- Management authentication accepts only signed `type=admin_session` tokens with the configured client ID, a valid expiry, a non-empty account/JTI, and current revocation/account state. `admin_public_marker` is only for public author identification; it cannot be used as a management Bearer token or session cookie.
+- Upgrading from untyped sessions requires every administrator to log in again. Drain old backend instances before switching traffic; an old instance still implements the old token validation. No new database migration is needed for this fix.
+- Public `GET /comment` and `GET /api/v1/comment` accept an omitted `status` or `status=1` only. Other values return 422 before cache/database access; the repository query also fixes `status=1`. Use the authenticated management comments API for moderation.
+- Management GET and HEAD use the same explicit read allowlist. New endpoints must be classified rather than inheriting read access automatically.
+
+| Read resource | Allowed roles |
+| --- | --- |
+| Existing content, dashboard, media browsing, public site-owner data | All defined administrator roles |
+| Settings | All defined roles; non-super administrators never receive password, secret, access-key, API-key or token settings |
+| Job list/detail | Existing owner checks remain; operators and super administrators can inspect all jobs |
+| Backup metadata / restore history, mail logs, audit logs | `operator`, `super_admin` |
+| Backup archive download, administrator accounts, privacy export, developer logs | `super_admin` only |
+
+Existing role-specific write permissions remain unchanged. Backup archives include settings/credentials and must not be treated as ordinary read-only content. Mail logs include recipient addresses and message bodies, so they are restricted to operational roles.
+
 ## Rollback
 
 - Application rollback: deploy the previous image digest. Migrations must remain backward compatible during a rolling deployment.
@@ -64,6 +81,12 @@
 - Kuma mock: health/test URL `http://127.0.0.1:18080/kuma`; movie lookups use the same base and return deterministic provider-keyed data.
 - Load performance data only into a database URL containing `test`: `PERFORMANCE_DATABASE_URL=... ./scripts/load-performance-fixture.sh small|medium|large`. Use `clean` to remove fixture rows.
 
+## Security Regression Tests
+
+- `./scripts/backend-integration.sh` includes `scripts/backend-security-regression.py` (Python 3.9+ standard library). It exercises real HTTP Cookie/Bearer rejection, legacy/v1 comment visibility with warm caches, all five limited roles including HEAD requests, and an ephemeral loopback SMTP server.
+- Mail acceptance checks cover independent new-comment/reply retries, temporary failure recovery, retry exhaustion, permanent rejection, invalid configuration, and mail/job status consistency. No mail is delivered to external SMTP providers.
+- Run only against newly created disposable PostgreSQL and Redis instances: the integration harness resets the public schema and flushes Redis. Never point it at existing project or production services.
+
 ## Incident Diagnostics
 
 - Use the response `x-request-id` to search structured JSON logs and `audit_log.request_id`.
@@ -74,8 +97,11 @@
 
 - Inspect jobs through `GET /admin-api/jobs`; filter with `status=queued|running|succeeded|failed|cancelled`.
 - Cancel an active job with `DELETE /admin-api/jobs/{job_id}`. A cancelled row is terminal and cannot be overwritten by a late task result.
-- AI, comment mail, backups, and direct-upload image processing use persistent jobs. Retryable internal/provider failures use bounded exponential retry; active dedupe keys prevent duplicate work.
-- On restart, unfinished in-memory jobs are marked failed with an interruption message. Submit them again after verifying the external side effect did not already complete.
+- AI, comment mail, backups, and direct-upload image processing use persistent jobs. AI, comment mail and direct-upload processing use bounded exponential retry for retryable internal/provider failures; active dedupe keys prevent duplicate work. Backup creation remains single-attempt: inspect its side effects before resubmitting.
+- Comment notification mail creates a separate `mail.comment_notification` job for each notice type (`new_comment` and, when applicable, `reply`), with an active dedupe key per comment/type. Each job has at most 3 attempts, with 1-second and 2-second retry delays. Failure of one notice never retries another notice already accepted by SMTP.
+- SMTP temporary/provider or connection failures propagate to the job and retry. Permanent SMTP rejections, invalid sender/recipient/configuration and TLS configuration failures are terminal; exhausted retries are `failed`, not `succeeded`. Each SMTP attempt is recorded in `mail_log` on a best-effort basis. Failure to persist a log after SMTP acceptance does not retry the delivery.
+- Successful mail job results contain `comment_id`, `notification` and `sent`. Disabled notifications or replies without an eligible parent/recipient complete with `sent=false`; this does not claim an email was sent.
+- On restart, unfinished in-memory jobs are marked failed with an interruption message. Submit them again after verifying the external side effect did not already complete. SMTP does not guarantee exactly-once delivery if a connection is lost after the provider accepts a message; verify provider receipts before manual resubmission.
 
 ## API Compatibility
 

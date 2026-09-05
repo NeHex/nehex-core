@@ -50,20 +50,18 @@ const COMMENT_COLUMNS: &str = r#"
     update_time
 "#;
 
-pub async fn list(
+pub async fn list_published(
     pool: &PgPool,
     target_type: &str,
     target_id: i64,
-    status: i64,
 ) -> AppResult<Vec<CommentRow>> {
     sqlx::query_as::<_, CommentRow>(&format!(
         "SELECT {COMMENT_COLUMNS} FROM comment \
-         WHERE target_type = $1 AND target_id = $2 AND status = $3 \
+         WHERE target_type = $1 AND target_id = $2 AND status = 1 \
          ORDER BY create_time ASC, id ASC"
     ))
     .bind(target_type)
     .bind(target_id)
-    .bind(status)
     .fetch_all(pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to list comments: {error}")))

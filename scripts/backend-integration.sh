@@ -23,7 +23,7 @@ case "$database_url" in
     ;;
 esac
 
-for command_name in curl jq; do
+for command_name in curl jq python3; do
   if ! command -v "$command_name" >/dev/null 2>&1; then
     printf '%s\n' "Missing required command: $command_name" >&2
     exit 1
@@ -94,7 +94,7 @@ sh -c "$redis_cli_cmd -u \"\$1\" FLUSHDB" sh "$redis_cli_url" >/dev/null
   METRICS_BEARER_TOKEN="$metrics_token" \
   cargo run --locked -- migrate
   DATABASE_URL="$database_url" cargo check --locked --features sqlx-checked
-  APP_ENV=test \
+  exec env APP_ENV=test \
   APP_PORT=${INTEGRATION_APP_PORT:-17878} \
   DB_URL="$database_url" \
   REDIS_ENABLED=true \
@@ -445,6 +445,8 @@ status=$(admin_status "$base_url/admin-api/audit-logs?page=1&page_size=20")
   cat "$response_body" >&2
   exit 1
 }
+
+PSQL_CMD="$psql_cmd" PSQL_DATABASE_URL="$psql_database_url" NEHEX_INTEGRATION_TEST=1 python3 "$root_dir/scripts/backend-security-regression.py" "$base_url" "$cookie_jar" "$article_id"
 
 status=$(admin_status -X POST "$base_url/admin-api/auth/logout")
 [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }

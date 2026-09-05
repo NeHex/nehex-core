@@ -52,6 +52,12 @@ fn role_allows(role: &str, method: &Method, path: &str) -> bool {
     if role == "super_admin" {
         return true;
     }
+    if !ADMIN_ROLES.contains(&role) {
+        return false;
+    }
+    if method == Method::GET || method == Method::HEAD {
+        return role_allows_read(role, path);
+    }
     if path.starts_with("/admin-accounts")
         || path.starts_with("/privacy/")
         || path == "/settings/account"
@@ -59,7 +65,7 @@ fn role_allows(role: &str, method: &Method, path: &str) -> bool {
         return false;
     }
     if path == "/auth/logout" {
-        return true;
+        return method == Method::POST;
     }
     if path.starts_with("/developer/") {
         return false;
@@ -67,14 +73,8 @@ fn role_allows(role: &str, method: &Method, path: &str) -> bool {
     if path.starts_with("/content/") && path.ends_with("/purge") {
         return false;
     }
-    if path == "/audit-logs" {
-        return role == "operator";
-    }
     if method == Method::DELETE && path.starts_with("/jobs/") {
         return matches!(role, "editor" | "moderator" | "media_manager");
-    }
-    if method == Method::GET || method == Method::HEAD {
-        return true;
     }
     match role {
         "editor" => matches_resource(
@@ -95,6 +95,40 @@ fn role_allows(role: &str, method: &Method, path: &str) -> bool {
         "media_manager" => matches_resource(path, &["media", "storage"]),
         "operator" => false,
         "viewer" => false,
+        _ => false,
+    }
+}
+
+fn role_allows_read(role: &str, path: &str) -> bool {
+    // Fail closed for new endpoints. Read-only does not imply non-sensitive:
+    // backup archives contain credentials and mail logs contain personal data.
+    let segments = path
+        .strip_prefix('/')
+        .unwrap_or(path)
+        .split('/')
+        .collect::<Vec<_>>();
+    match segments.as_slice() {
+        ["backups"] | ["backups", "restore-jobs"] | ["mail-logs"] | ["audit-logs"] => {
+            role == "operator"
+        }
+        ["articles" | "dailies" | "albums" | "pages" | "projects", id]
+        | [
+            "content",
+            "article" | "daily" | "album" | "page" | "project",
+            id,
+            "versions",
+        ]
+        | ["media", "folders", id, "images"] => id.parse::<i64>().is_ok_and(|id| id > 0),
+        ["jobs", id] => uuid::Uuid::parse_str(id).is_ok(),
+        ["auth", "me" | "public-marker"]
+        | ["dashboard" | "settings" | "jobs"]
+        | ["settings", "site-owner"]
+        | ["settings", "kuma-api", _, _]
+        | ["articles" | "dailies" | "albums" | "pages" | "projects"]
+        | ["comments" | "friends" | "friend-applies" | "friend-exchange-info"]
+        | ["content", "trash"]
+        | ["media", "library"]
+        | ["kuma", "movies"] => true,
         _ => false,
     }
 }
@@ -440,5 +474,62 @@ mod tests {
         assert!(!role_allows("viewer", &Method::PUT, "/settings"));
         assert!(!role_allows("operator", &Method::GET, "/admin-accounts"));
         assert!(role_allows("viewer", &Method::POST, "/auth/logout"));
+    }
+
+    #[test]
+    fn sensitive_reads_are_explicit_and_head_has_the_same_permissions() {
+        for method in [Method::GET, Method::HEAD] {
+            for role in super::ADMIN_ROLES {
+                for path in [
+                    "/backups/demo.tar.gz/download",
+                    "/admin-accounts",
+                    "/privacy/export",
+                    "/developer/logs",
+                    "/settings/account",
+                ] {
+                    assert_eq!(
+                        role_allows(role, &method, path),
+                        *role == "super_admin",
+                        "{role} {method} {path}"
+                    );
+                }
+                for path in [
+                    "/backups",
+                    "/backups/restore-jobs",
+                    "/mail-logs",
+                    "/audit-logs",
+                ] {
+                    assert_eq!(
+                        role_allows(role, &method, path),
+                        matches!(*role, "super_admin" | "operator"),
+                        "{role} {method} {path}"
+                    );
+                }
+                for path in [
+                    "/articles",
+                    "/articles/1",
+                    "/auth/me",
+                    "/settings",
+                    "/content/article/1/versions",
+                    "/media/library",
+                    "/jobs",
+                ] {
+                    assert!(role_allows(role, &method, path), "{role} {method} {path}");
+                }
+                if *role != "super_admin" {
+                    for path in [
+                        "/new-sensitive-endpoint",
+                        "/settings/new-secret-export",
+                        "/articles/1/export",
+                        "/articles/export",
+                        "/jobs/export",
+                        "/backups/other",
+                    ] {
+                        assert!(!role_allows(role, &method, path));
+                    }
+                }
+            }
+            assert!(!role_allows("unknown", &method, "/articles"));
+        }
     }
 }

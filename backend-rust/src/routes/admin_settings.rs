@@ -881,6 +881,7 @@ fn is_secret_setting_key(key: &str) -> bool {
     normalized.contains("password")
         || normalized.contains("secret")
         || normalized.contains("access_key")
+        || normalized.contains("api_key")
         || normalized.ends_with("_token")
 }
 
@@ -1346,4 +1347,30 @@ async fn invalidate_settings_cache(state: &AppState) {
 async fn invalidate_kuma_related_cache(state: &AppState) {
     state.runtime_cache.delete(KUMA_MOVIE_CACHE_KEY).await;
     state.runtime_cache.delete(DAILIES_CACHE_KEY).await;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn secret_settings_are_not_part_of_non_super_admin_reads() {
+        for key in [
+            "user_account_password",
+            "mail_smtp_password",
+            "ai_api_key",
+            "AI_API_KEY",
+            "object_storage_s3_access_key_id",
+            "object_storage_s3_secret_access_key",
+            "metrics_bearer_token",
+        ] {
+            assert!(super::is_secret_setting_key(key), "{key}");
+        }
+        for key in [
+            "site_title",
+            "nehex_article_class",
+            "ai_model",
+            "object_storage_provider",
+        ] {
+            assert!(!super::is_secret_setting_key(key), "{key}");
+        }
+    }
 }

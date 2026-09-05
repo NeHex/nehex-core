@@ -171,30 +171,57 @@ pub(crate) struct MailNoticeCommentContext {
     pub create_time: NaiveDateTime,
 }
 
+#[derive(Clone, Copy)]
+enum CommentNoticeKind {
+    NewComment,
+    Reply,
+}
+
+impl CommentNoticeKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::NewComment => "new_comment",
+            Self::Reply => "reply",
+        }
+    }
+}
+
 pub(crate) async fn spawn_comment_notification_mails(
     state: &AppState,
     comment: MailNoticeCommentContext,
 ) {
-    let comment_id = comment.id;
-    let result = background_job_service::spawn(
-        state,
-        "mail.comment_notification",
-        "system",
-        background_job_service::JobOptions {
-            max_attempts: 1,
-            dedupe_key: Some(format!("comment-mail:{comment_id}")),
-        },
-        move |state| {
-            let comment = comment.clone();
-            Box::pin(async move {
-                send_comment_notification_mails_best_effort(&state, &comment).await;
-                Ok(serde_json::json!({ "comment_id": comment_id }))
-            })
-        },
-    )
-    .await;
-    if let Err(error) = result {
-        warn!("Failed to create comment mail notification job: {error}");
+    // Each recipient gets an independent retry boundary: a failing reply must
+    // never resend a new-comment notice that SMTP has already accepted.
+    for kind in [CommentNoticeKind::NewComment, CommentNoticeKind::Reply] {
+        if matches!(kind, CommentNoticeKind::Reply) && comment.parent_id <= 0 {
+            continue;
+        }
+        let comment = comment.clone();
+        let comment_id = comment.id;
+        let result = background_job_service::spawn(
+            state,
+            "mail.comment_notification",
+            "system",
+            background_job_service::JobOptions {
+                max_attempts: 3,
+                dedupe_key: Some(format!("comment-mail:{comment_id}:{}", kind.key())),
+            },
+            move |state| {
+                let comment = comment.clone();
+                Box::pin(async move {
+                    let sent = send_comment_notification_mail(&state, &comment, kind).await?;
+                    Ok(serde_json::json!({
+                        "comment_id": comment_id,
+                        "notification": kind.key(),
+                        "sent": sent,
+                    }))
+                })
+            },
+        )
+        .await;
+        if let Err(error) = result {
+            warn!("Failed to create comment mail notification job: {error}");
+        }
     }
 }
 
@@ -256,7 +283,8 @@ pub async fn admin_test_mail_smtp(
                 message: "SMTP 通信成功，测试邮件已发送".to_string(),
             }))
         }
-        Err(error_message) => {
+        Err(error) => {
+            let error_message = error.to_string();
             persist_mail_log(
                 &state,
                 MailLogEntry::new("smtp_test", "smtp_test", &recipient, &subject, &body, None)
@@ -408,26 +436,38 @@ pub async fn admin_list_mail_logs(
     }))
 }
 
-pub(crate) async fn send_comment_notification_mails_best_effort(
+async fn send_comment_notification_mail(
     state: &AppState,
     comment: &MailNoticeCommentContext,
-) {
-    let settings = match load_mail_notification_settings(state).await {
-        Ok(settings) => settings,
-        Err(error) => {
-            warn!("Skip comment mail notification due to settings error: {error}");
-            return;
+    kind: CommentNoticeKind,
+) -> AppResult<bool> {
+    let settings = load_mail_notification_settings(state).await?;
+    let parent = match kind {
+        CommentNoticeKind::NewComment => {
+            if !settings.notify_new_comment_enabled {
+                return Ok(false);
+            }
+            if settings.notify_admin_email.trim().is_empty() {
+                return Err(AppError::Unprocessable(
+                    "Comment notification recipient email is required".to_string(),
+                ));
+            }
+            None
+        }
+        CommentNoticeKind::Reply => {
+            if !settings.notify_reply_enabled || comment.parent_id <= 0 {
+                return Ok(false);
+            }
+            let Some(parent) = load_parent_comment(state, comment.parent_id).await? else {
+                return Ok(false);
+            };
+            if normalize_optional_text(parent.email.clone()).is_none() {
+                return Ok(false);
+            }
+            Some(parent)
         }
     };
-
-    let target_path = match build_target_path(state, &comment.target_type, comment.target_id).await
-    {
-        Ok(path) => path,
-        Err(error) => {
-            warn!("Failed to build comment target path: {error}");
-            "/".to_string()
-        }
-    };
+    let target_path = build_target_path(state, &comment.target_type, comment.target_id).await?;
     let target_url = join_site_url(&settings.site_url, &target_path);
     let comment_url = with_comment_anchor(&target_url, comment.id);
     let parent_comment_url = if comment.parent_id > 0 {
@@ -436,16 +476,34 @@ pub(crate) async fn send_comment_notification_mails_best_effort(
         String::new()
     };
 
-    let mut base_context = HashMap::<&str, String>::new();
-    base_context.insert("site_title", settings.site_title.clone());
-    base_context.insert("target_type", comment.target_type.clone());
-    base_context.insert("target_id", comment.target_id.to_string());
-    base_context.insert("target_url", target_url.clone());
-    base_context.insert("comment_url", comment_url.clone());
-    base_context.insert("parent_comment_url", parent_comment_url);
+    let mut context = HashMap::<&str, String>::new();
+    context.insert("site_title", settings.site_title.clone());
+    context.insert("target_type", comment.target_type.clone());
+    context.insert("target_id", comment.target_id.to_string());
+    context.insert("target_url", target_url.clone());
+    context.insert("comment_url", comment_url.clone());
+    context.insert("parent_comment_url", parent_comment_url);
 
-    if settings.notify_new_comment_enabled && !settings.notify_admin_email.trim().is_empty() {
-        let mut context = base_context.clone();
+    let (category, recipient, subject_template, body_template) = if let Some(parent) = parent {
+        context.insert(
+            "parent_comment_url",
+            with_comment_anchor(&target_url, parent.id),
+        );
+        context.insert("parent_nickname", parent.nickname);
+        context.insert("parent_content", parent.content);
+        context.insert("reply_nickname", comment.nickname.clone());
+        context.insert("reply_content", comment.content.clone());
+        context.insert(
+            "reply_time",
+            comment.create_time.format("%Y-%m-%d %H:%M:%S").to_string(),
+        );
+        (
+            "reply_notice",
+            normalize_optional_text(parent.email).unwrap_or_default(),
+            &settings.reply_subject_template,
+            &settings.reply_body_template,
+        )
+    } else {
         context.insert("comment_nickname", comment.nickname.clone());
         context.insert(
             "comment_email",
@@ -456,74 +514,30 @@ pub(crate) async fn send_comment_notification_mails_best_effort(
             "comment_time",
             comment.create_time.format("%Y-%m-%d %H:%M:%S").to_string(),
         );
-
-        let subject = render_template(&settings.new_comment_subject_template, &context);
-        let mut body = render_template(&settings.new_comment_body_template, &context);
-        body = append_direct_link_if_missing(&body, &comment_url);
-
-        send_and_record_comment_notice(
-            state,
-            &settings.smtp,
-            MailLogEntry::new(
-                "new_comment_notice",
-                "new_comment",
-                &settings.notify_admin_email,
-                &subject,
-                &body,
-                Some(comment.id),
-            ),
+        (
+            "new_comment_notice",
+            settings.notify_admin_email.clone(),
+            &settings.new_comment_subject_template,
+            &settings.new_comment_body_template,
         )
-        .await;
-    }
-
-    if !settings.notify_reply_enabled || comment.parent_id <= 0 {
-        return;
-    }
-
-    let parent_comment = match load_parent_comment(state, comment.parent_id).await {
-        Ok(Some(parent)) => parent,
-        Ok(None) => return,
-        Err(error) => {
-            warn!("Failed to load parent comment for notification: {error}");
-            return;
-        }
     };
-    let recipient = normalize_optional_text(parent_comment.email.clone()).unwrap_or_default();
-    if recipient.is_empty() {
-        return;
-    }
-
-    let mut context = base_context;
-    context.insert("parent_nickname", parent_comment.nickname);
-    context.insert("parent_content", parent_comment.content);
-    context.insert(
-        "parent_comment_url",
-        with_comment_anchor(&target_url, parent_comment.id),
-    );
-    context.insert("reply_nickname", comment.nickname.clone());
-    context.insert("reply_content", comment.content.clone());
-    context.insert(
-        "reply_time",
-        comment.create_time.format("%Y-%m-%d %H:%M:%S").to_string(),
-    );
-
-    let subject = render_template(&settings.reply_subject_template, &context);
-    let mut body = render_template(&settings.reply_body_template, &context);
-    body = append_direct_link_if_missing(&body, &comment_url);
-
+    let subject = render_template(subject_template, &context);
+    let body =
+        append_direct_link_if_missing(&render_template(body_template, &context), &comment_url);
     send_and_record_comment_notice(
         state,
         &settings.smtp,
         MailLogEntry::new(
-            "reply_notice",
-            "reply",
+            category,
+            kind.key(),
             &recipient,
             &subject,
             &body,
             Some(comment.id),
         ),
     )
-    .await;
+    .await?;
+    Ok(true)
 }
 
 fn build_runtime_smtp_config(payload: &AdminMailSmtpTestRequest) -> AppResult<SmtpRuntimeConfig> {
@@ -568,19 +582,24 @@ fn send_smtp_mail(
     to_email: &str,
     subject: &str,
     body: &str,
-) -> Result<(), String> {
+) -> AppResult<()> {
+    if config.host.trim().is_empty() {
+        return Err(AppError::Unprocessable("SMTP host is required".to_string()));
+    }
     let recipient = normalize_optional_text(Some(to_email.to_string())).unwrap_or_default();
     if recipient.is_empty() {
-        return Err("Recipient email is required".to_string());
+        return Err(AppError::Unprocessable(
+            "Recipient email is required".to_string(),
+        ));
     }
 
     let from_address = config
         .from_email
         .parse()
-        .map_err(|error| format!("Invalid from email: {error}"))?;
+        .map_err(|error| AppError::Unprocessable(format!("Invalid from email: {error}")))?;
     let to_address = recipient
         .parse()
-        .map_err(|error| format!("Invalid recipient email: {error}"))?;
+        .map_err(|error| AppError::Unprocessable(format!("Invalid recipient email: {error}")))?;
 
     let from_mailbox = if config.from_name.trim().is_empty() {
         Mailbox::new(None, from_address)
@@ -593,17 +612,21 @@ fn send_smtp_mail(
         .to(Mailbox::new(None, to_address))
         .subject(subject.trim())
         .body(body.to_string())
-        .map_err(|error| format!("Failed to build email message: {error}"))?;
+        .map_err(|error| {
+            AppError::Unprocessable(format!("Failed to build email message: {error}"))
+        })?;
 
     let mut builder = match config.security.as_str() {
         "none" => SmtpTransport::builder_dangerous(&config.host).tls(Tls::None),
         "starttls" => {
-            let tls = TlsParameters::new(config.host.clone())
-                .map_err(|error| format!("Failed to configure STARTTLS: {error}"))?;
+            let tls = TlsParameters::new(config.host.clone()).map_err(|error| {
+                AppError::Unprocessable(format!("Failed to configure STARTTLS: {error}"))
+            })?;
             SmtpTransport::builder_dangerous(&config.host).tls(Tls::Required(tls))
         }
-        _ => SmtpTransport::relay(&config.host)
-            .map_err(|error| format!("Failed to configure SMTP relay: {error}"))?,
+        _ => SmtpTransport::relay(&config.host).map_err(|error| {
+            AppError::Unprocessable(format!("Failed to configure SMTP relay: {error}"))
+        })?,
     };
 
     builder = builder
@@ -618,9 +641,14 @@ fn send_smtp_mail(
     }
 
     let transport = builder.build();
-    transport
-        .send(&message)
-        .map_err(|error| format!("SMTP send failed: {error}"))?;
+    transport.send(&message).map_err(|error| {
+        let message = format!("SMTP send failed: {error}");
+        if error.is_permanent() || error.is_client() || error.is_tls() {
+            AppError::Unprocessable(message)
+        } else {
+            AppError::ServiceUnavailable(message)
+        }
+    })?;
 
     Ok(())
 }
@@ -630,10 +658,10 @@ async fn send_smtp_mail_async(
     to_email: String,
     subject: String,
     body: String,
-) -> Result<(), String> {
+) -> AppResult<()> {
     tokio::task::spawn_blocking(move || send_smtp_mail(&config, &to_email, &subject, &body))
         .await
-        .map_err(|error| format!("SMTP task join failed: {error}"))?
+        .map_err(|error| AppError::internal(format!("SMTP task join failed: {error}")))?
 }
 
 struct MailLogEntry {
@@ -681,13 +709,7 @@ async fn persist_mail_log(state: &AppState, entry: MailLogEntry) {
         .as_deref()
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
-        .map(|value| {
-            if value.len() > 4000 {
-                value[..4000].to_string()
-            } else {
-                value.to_string()
-            }
-        });
+        .map(|value| value.chars().take(4000).collect::<String>());
 
     let sent_at = if entry.status == "success" {
         Some(Utc::now().naive_utc())
@@ -732,7 +754,7 @@ async fn send_and_record_comment_notice(
     state: &AppState,
     smtp: &SmtpRuntimeConfig,
     entry: MailLogEntry,
-) {
+) -> AppResult<()> {
     match send_smtp_mail_async(
         smtp.clone(),
         entry.to_email.clone(),
@@ -741,11 +763,15 @@ async fn send_and_record_comment_notice(
     )
     .await
     {
-        Ok(_) => {
+        Ok(()) => {
+            // Logging is best effort after SMTP acceptance. A log-write failure
+            // must not turn an already delivered message into a retry.
             persist_mail_log(state, entry).await;
+            Ok(())
         }
-        Err(error_message) => {
-            persist_mail_log(state, entry.failed(error_message)).await;
+        Err(error) => {
+            persist_mail_log(state, entry.failed(error.to_string())).await;
+            Err(error)
         }
     }
 }
@@ -1044,5 +1070,85 @@ fn normalize_smtp_security(value: Option<&str>) -> String {
         normalized
     } else {
         "ssl".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SmtpRuntimeConfig, send_smtp_mail};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    fn smtp_config(port: u16) -> SmtpRuntimeConfig {
+        SmtpRuntimeConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            security: "none".to_string(),
+            username: String::new(),
+            password: String::new(),
+            from_email: "sender@example.com".to_string(),
+            from_name: String::new(),
+            timeout_seconds: 3,
+        }
+    }
+
+    #[test]
+    fn smtp_temporary_and_permanent_failures_have_different_retry_policies() {
+        for (banner, retryable) in [
+            ("421 temporary failure\r\n", true),
+            ("554 permanent failure\r\n", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = smtp_config(listener.local_addr().unwrap().port());
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .write_all(b"220 localhost regression SMTP\r\n")
+                    .unwrap();
+                let reader_stream = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(reader_stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line.to_ascii_uppercase().starts_with("MAIL FROM:") {
+                        stream.write_all(banner.as_bytes()).unwrap();
+                        return;
+                    }
+                    if line.to_ascii_uppercase().starts_with("EHLO ") {
+                        stream
+                            .write_all(b"250-localhost\r\n250 8BITMIME\r\n")
+                            .unwrap();
+                    }
+                }
+            });
+            let error = send_smtp_mail(&config, "reader@example.com", "test", "body").unwrap_err();
+            assert_eq!(error.is_retryable(), retryable, "{error}");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn smtp_invalid_addresses_and_missing_host_do_not_retry() {
+        let config = smtp_config(1);
+        for recipient in ["", "invalid-address"] {
+            assert!(
+                !send_smtp_mail(&config, recipient, "test", "body")
+                    .unwrap_err()
+                    .is_retryable()
+            );
+        }
+        let mut invalid_config = config;
+        invalid_config.host.clear();
+        assert!(
+            !send_smtp_mail(&invalid_config, "reader@example.com", "test", "body")
+                .unwrap_err()
+                .is_retryable()
+        );
     }
 }

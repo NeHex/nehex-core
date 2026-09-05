@@ -1595,6 +1595,15 @@ struct CommentDetailResponse {
     data: CommentItem,
 }
 
+fn validate_public_comment_status(status: Option<i64>) -> AppResult<()> {
+    if status.is_some_and(|value| value != COMMENT_CACHE_STATUS_PUBLISHED) {
+        return Err(AppError::Unprocessable(
+            "Public comments only support status=1".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn get_comments(
     State(state): State<AppState>,
     Query(query): Query<CommentListQuery>,
@@ -1609,11 +1618,11 @@ async fn get_comments(
         return Err(AppError::Unprocessable("Invalid target_id".to_string()));
     }
 
-    let status = query.status.unwrap_or(COMMENT_CACHE_STATUS_PUBLISHED);
-    if !(0..=1).contains(&status) {
-        return Err(AppError::Unprocessable("Invalid status".to_string()));
-    }
-    let cache_key = format!("comments:list:{target_type}:{}:{status}", query.target_id);
+    validate_public_comment_status(query.status)?;
+    let cache_key = format!(
+        "comments:list:{target_type}:{}:{COMMENT_CACHE_STATUS_PUBLISHED}",
+        query.target_id
+    );
     if let Some(cached) = state
         .runtime_cache
         .get::<Vec<CommentItem>>(&cache_key)
@@ -1623,7 +1632,7 @@ async fn get_comments(
     }
 
     let rows =
-        comment_repository::list(&state.db_pool, &target_type, query.target_id, status).await?;
+        comment_repository::list_published(&state.db_pool, &target_type, query.target_id).await?;
 
     let items = rows.into_iter().map(map_comment_item).collect::<Vec<_>>();
     let tree = build_comment_tree(items);
@@ -2292,5 +2301,17 @@ mod tests {
         let cookie = format_liked_cookie_value(ARTICLE_LIKE_COOKIE_KEY, &[3, 2, 4]);
         assert!(cookie.starts_with("article_liked_ids=3,2,4;"));
         assert!(cookie.contains("SameSite=Lax"));
+    }
+
+    #[test]
+    fn public_comments_only_accept_published_status() {
+        assert!(super::validate_public_comment_status(None).is_ok());
+        assert!(super::validate_public_comment_status(Some(1)).is_ok());
+        for status in [0, -1, 2, i64::MIN, i64::MAX] {
+            assert!(matches!(
+                super::validate_public_comment_status(Some(status)),
+                Err(crate::error::AppError::Unprocessable(_))
+            ));
+        }
     }
 }

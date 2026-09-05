@@ -26,6 +26,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const ADMIN_TOKEN_COOKIE_KEY: &str = "nehex_admin_token";
 pub const ADMIN_PUBLIC_MARKER_COOKIE_KEY: &str = "nehex_admin_marker";
+const ADMIN_SESSION_TOKEN_TYPE: &str = "admin_session";
+const ADMIN_PUBLIC_MARKER_TOKEN_TYPE: &str = "admin_public_marker";
 
 const INSTALL_COMPLETED_KEY: &str = "install_completed";
 const ADMIN_MANAGER_WEB_KEY: &str = "admin_manager_web";
@@ -304,14 +306,20 @@ pub async fn admin_login(
         .security_store
         .account_version(&expected_account)
         .await?;
-    let token = create_admin_token(&state, &expected_account, expires_at, "", session_version)?;
+    let token = create_admin_token(
+        &state,
+        &expected_account,
+        expires_at,
+        ADMIN_SESSION_TOKEN_TYPE,
+        session_version,
+    )?;
 
     let marker_expires_at = now + state.settings.admin_api_token_ttl_seconds.max(300);
     let marker_token = create_admin_token(
         &state,
         &expected_account,
         marker_expires_at,
-        "admin_public_marker",
+        ADMIN_PUBLIC_MARKER_TOKEN_TYPE,
         session_version,
     )?;
 
@@ -490,7 +498,7 @@ pub async fn admin_public_marker(
         &state,
         &principal.account,
         marker_expires_at,
-        "admin_public_marker",
+        ADMIN_PUBLIC_MARKER_TOKEN_TYPE,
         principal.session_version,
     )?;
 
@@ -632,16 +640,13 @@ pub async fn resolve_admin_account_from_public_marker(
         return None;
     }
 
-    let claims = decode_token_claims(&state.settings.admin_api_secret, marker).ok()?;
-    if claims.token_type != "admin_public_marker" {
-        return None;
-    }
-    if claims.exp <= Utc::now().timestamp() {
-        return None;
-    }
-    if claims.account.trim().is_empty() {
-        return None;
-    }
+    let claims = decode_typed_token_claims(
+        &state.settings.admin_api_secret,
+        marker,
+        &state.settings.admin_api_client_id,
+        ADMIN_PUBLIC_MARKER_TOKEN_TYPE,
+    )
+    .ok()?;
     if validate_claim_security_state(state, &claims).await.is_err() {
         return None;
     }
@@ -678,13 +683,36 @@ pub async fn resolve_admin_identity_from_headers(
 }
 
 async fn decode_admin_token(state: &AppState, token: &str) -> AppResult<AdminPrincipal> {
-    let claims = decode_token_claims(&state.settings.admin_api_secret, token)
-        .map_err(|_| AppError::Unauthorized(crate::i18n::current_message("auth.invalid_token")))?;
+    let claims = decode_typed_token_claims(
+        &state.settings.admin_api_secret,
+        token,
+        &state.settings.admin_api_client_id,
+        ADMIN_SESSION_TOKEN_TYPE,
+    )?;
+    let role = validate_claim_security_state(state, &claims).await?;
 
-    if claims.client != state.settings.admin_api_client_id {
-        return Err(AppError::Unauthorized(
-            "Invalid admin token client".to_string(),
-        ));
+    Ok(AdminPrincipal {
+        account: claims.account,
+        role,
+        expires_at: claims.exp,
+        session_version: claims.session_version,
+    })
+}
+
+// Token purpose is checked before any shared security-state or database lookup.
+// Legacy untyped sessions intentionally require a fresh login after this upgrade.
+fn decode_typed_token_claims(
+    secret: &str,
+    token: &str,
+    client_id: &str,
+    expected_type: &str,
+) -> AppResult<AdminTokenClaims> {
+    let claims = decode_token_claims(secret, token)
+        .map_err(|_| AppError::Unauthorized(crate::i18n::current_message("auth.invalid_token")))?;
+    if claims.token_type != expected_type || claims.client != client_id {
+        return Err(AppError::Unauthorized(crate::i18n::current_message(
+            "auth.invalid_token",
+        )));
     }
     if claims.account.trim().is_empty() || claims.jti.trim().is_empty() {
         return Err(AppError::Unauthorized(
@@ -696,14 +724,7 @@ async fn decode_admin_token(state: &AppState, token: &str) -> AppResult<AdminPri
             "auth.token_expired",
         )));
     }
-    let role = validate_claim_security_state(state, &claims).await?;
-
-    Ok(AdminPrincipal {
-        account: claims.account,
-        role,
-        expires_at: claims.exp,
-        session_version: claims.session_version,
-    })
+    Ok(claims)
 }
 
 async fn validate_claim_security_state(
@@ -1899,5 +1920,90 @@ mod tests {
             (true, false)
         );
         assert_eq!(verify_admin_password("wrong", &hash), (false, false));
+    }
+
+    fn typed_test_claims(token_type: &str) -> AdminTokenClaims {
+        AdminTokenClaims {
+            account: "admin".to_string(),
+            client: "nehex-admin".to_string(),
+            exp: Utc::now().timestamp() + 300,
+            iat: Utc::now().timestamp(),
+            jti: "typed-test-jti".to_string(),
+            session_version: 0,
+            token_type: token_type.to_string(),
+        }
+    }
+
+    #[test]
+    fn token_purposes_are_not_interchangeable_and_legacy_sessions_are_rejected() {
+        use super::{
+            ADMIN_PUBLIC_MARKER_TOKEN_TYPE, ADMIN_SESSION_TOKEN_TYPE, decode_typed_token_claims,
+        };
+        for token_type in [
+            ADMIN_SESSION_TOKEN_TYPE,
+            ADMIN_PUBLIC_MARKER_TOKEN_TYPE,
+            "",
+            "unknown",
+        ] {
+            let claims = typed_test_claims(token_type);
+            let token = encode_token_claims("test-secret", &claims).unwrap();
+            for expected_type in [ADMIN_SESSION_TOKEN_TYPE, ADMIN_PUBLIC_MARKER_TOKEN_TYPE] {
+                assert_eq!(
+                    decode_typed_token_claims("test-secret", &token, "nehex-admin", expected_type)
+                        .is_ok(),
+                    token_type == expected_type,
+                    "token type {token_type:?} must not gain {expected_type} capabilities",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_signed_token_with_no_type_claim_is_rejected() {
+        use base64::Engine;
+        use hmac::Mac;
+        let mut payload = serde_json::to_value(typed_test_claims("admin_session")).unwrap();
+        payload.as_object_mut().unwrap().remove("type");
+        let encoded = super::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+        let mut mac = super::HmacSha256::new_from_slice(b"test-secret").unwrap();
+        mac.update(encoded.as_bytes());
+        let signature = super::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        assert!(
+            super::decode_typed_token_claims(
+                "test-secret",
+                &format!("{encoded}.{signature}"),
+                "nehex-admin",
+                super::ADMIN_SESSION_TOKEN_TYPE,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn typed_tokens_require_valid_client_expiry_and_security_identifiers() {
+        for token_type in [
+            super::ADMIN_SESSION_TOKEN_TYPE,
+            super::ADMIN_PUBLIC_MARKER_TOKEN_TYPE,
+        ] {
+            for invalid_field in ["client", "expiry", "account", "jti"] {
+                let mut claims = typed_test_claims(token_type);
+                match invalid_field {
+                    "client" => claims.client = "another-client".to_string(),
+                    "expiry" => claims.exp = Utc::now().timestamp(),
+                    "account" => claims.account = " ".to_string(),
+                    _ => claims.jti.clear(),
+                }
+                let token = encode_token_claims("test-secret", &claims).unwrap();
+                assert!(
+                    super::decode_typed_token_claims(
+                        "test-secret",
+                        &token,
+                        "nehex-admin",
+                        token_type
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
 }
