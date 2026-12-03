@@ -30,7 +30,7 @@ sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 image = { version = "0.25.10", default-features = false, features = ["avif", "bmp", "gif", "jpeg", "png", "webp"] }
-base64 = "0.22"
+base64 = "0.23"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid", "json", "derive", "migrate", "macros"] }
 thiserror = "2.0"
