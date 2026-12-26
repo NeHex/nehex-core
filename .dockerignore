@@ -14,6 +14,7 @@ __pycache__
 
 app/nehex-admin/node_modules
 app/nehex-admin/dist
+backend-rust/target/
 
 *.log
 storage

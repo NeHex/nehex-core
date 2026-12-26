@@ -18,13 +18,14 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: USE_CHINA_MIRRORS=false
           load: true
           tags: nehex-core:ci
       - uses: anchore/sbom-action@v0
         with:
           image: nehex-core:ci
           output-file: nehex-core.spdx.json
-      - uses: aquasecurity/trivy-action@0.33.1
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: nehex-core:ci
           format: sarif

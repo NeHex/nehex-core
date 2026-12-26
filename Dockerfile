@@ -1,33 +1,26 @@
 # syntax=docker/dockerfile:1.7
 
 ARG DOCKERHUB_MIRROR=docker.io
+ARG USE_CHINA_MIRRORS=true
 
 FROM ${DOCKERHUB_MIRROR}/library/node:22-alpine AS frontend-builder
+ARG USE_CHINA_MIRRORS
 WORKDIR /app/app/nehex-admin
-
-RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories
 
 COPY app/nehex-admin/package.json app/nehex-admin/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
-    npm ci --registry=https://registry.npmmirror.com
+    if [ "$USE_CHINA_MIRRORS" = true ]; then npm ci --registry=https://registry.npmmirror.com; \
+    else npm ci --registry=https://registry.npmjs.org --replace-registry-host=always; fi
 
 COPY app/nehex-admin ./
 RUN npm run build
 
 FROM ${DOCKERHUB_MIRROR}/library/rust:1-bookworm AS backend-builder
+ARG USE_CHINA_MIRRORS
 WORKDIR /app
 
-RUN mkdir -p /usr/local/cargo/conf && \
-    echo '[source.crates-io]' > /usr/local/cargo/config.toml && \
-    echo 'replace-with = "aliyun-sparse"' >> /usr/local/cargo/config.toml && \
-    echo '[source.aliyun-sparse]' >> /usr/local/cargo/config.toml && \
-    echo 'registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"' >> /usr/local/cargo/config.toml && \
-    echo '[net]' >> /usr/local/cargo/config.toml && \
-    echo 'retry = 10' >> /usr/local/cargo/config.toml && \
-    echo 'git-fetch-with-cli = true' >> /usr/local/cargo/config.toml && \
-    echo '[http]' >> /usr/local/cargo/config.toml && \
-    echo 'timeout = 120' >> /usr/local/cargo/config.toml && \
-    echo 'multiplexing = false' >> /usr/local/cargo/config.toml
+RUN --mount=type=bind,source=.cargo/config.toml,target=/tmp/nehex-cargo.toml \
+    if [ "$USE_CHINA_MIRRORS" = true ]; then cp /tmp/nehex-cargo.toml "$CARGO_HOME/config.toml"; fi
 
 COPY backend-rust/Cargo.toml backend-rust/Cargo.lock ./backend-rust/
 RUN mkdir -p /app/backend-rust/src
@@ -46,10 +39,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp /app/backend-rust/target/release/backend-rust /app/backend-rust-release
 
 FROM ${DOCKERHUB_MIRROR}/library/debian:bookworm-slim AS runtime
+ARG USE_CHINA_MIRRORS
 ENV ADMIN_MANAGER_BUILD_ON_STARTUP=false
 ENV APP_ENV=prod
 
-RUN sed -i "s@deb.debian.org@mirrors.aliyun.com@g" /etc/apt/sources.list.d/debian.sources && \
+RUN if [ "$USE_CHINA_MIRRORS" = true ]; then sed -i "s@deb.debian.org@mirrors.aliyun.com@g" /etc/apt/sources.list.d/debian.sources; fi && \
     apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/*

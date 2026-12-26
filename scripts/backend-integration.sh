@@ -81,6 +81,7 @@ fi
 sh -c "$psql_cmd \"\$1\" -v ON_ERROR_STOP=1 -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;'" sh "$psql_database_url" >/dev/null
 sh -c "$redis_cli_cmd -u \"\$1\" FLUSHDB" sh "$redis_cli_url" >/dev/null
 
+# Finish cold builds, migrations and SQL validation before timing server readiness.
 (
   cd "$backend_dir"
   APP_ENV=test \
@@ -94,6 +95,10 @@ sh -c "$redis_cli_cmd -u \"\$1\" FLUSHDB" sh "$redis_cli_url" >/dev/null
   METRICS_BEARER_TOKEN="$metrics_token" \
   cargo run --locked -- migrate
   DATABASE_URL="$database_url" cargo check --locked --features sqlx-checked
+)
+
+(
+  cd "$backend_dir"
   exec env APP_ENV=test \
   APP_PORT=${INTEGRATION_APP_PORT:-17878} \
   DB_URL="$database_url" \
