@@ -285,11 +285,26 @@ status=$(admin_status -H 'Content-Type: application/json' -d "$article_body" "$b
 article_id=$(jq -r '.data.id' "$response_body")
 article_version=$(jq -r '.data.version' "$response_body")
 
-update_body=$(jq -cn --arg version "$article_version" '{expected_version:$version,title:"Integration optimistic lock updated",articleTopImage:null,aiSummary:null,class:"default",read:0,like_count:0,tag:"integration",top:0,status:1,content:"updated"}')
+# Visitors interact after the editor has loaded the original version.
+for action in read like; do
+  status=$(request_status -X POST "$base_url/article/$article_id/$action")
+  [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+done
+update_body=$(jq -cn --arg version "$article_version" --argjson article "$article_body" '$article | del(.read, .like_count) + {expected_version:$version,title:"Integration optimistic lock updated",content:"updated"}')
 status=$(admin_status -X PUT -H 'Content-Type: application/json' -d "$update_body" "$base_url/admin-api/articles/$article_id")
 [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+jq -e '.data.read == 1 and .data.like_count == 1 and .data.content == "updated"' "$response_body" >/dev/null || { cat "$response_body" >&2; exit 1; }
+edited_version=$(jq -er '.data.version' "$response_body")
 status=$(admin_status -X PUT -H 'Content-Type: application/json' -d "$update_body" "$base_url/admin-api/articles/$article_id")
 [ "$status" = 409 ] || { cat "$response_body" >&2; exit 1; }
+
+counter_body=$(jq -cn --arg version "$edited_version" --argjson article "$update_body" '$article + {expected_version:$version,read:0,expected_read:0,like_count:2,expected_like_count:1}')
+status=$(admin_status -X PUT -H 'Content-Type: application/json' -d "$counter_body" "$base_url/admin-api/articles/$article_id")
+[ "$status" = 409 ] || { cat "$response_body" >&2; exit 1; }
+counter_body=$(printf '%s' "$counter_body" | jq -c '.expected_read = 1')
+status=$(admin_status -X PUT -H 'Content-Type: application/json' -d "$counter_body" "$base_url/admin-api/articles/$article_id")
+[ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+jq -e '.data.read == 0 and .data.like_count == 2' "$response_body" >/dev/null || { cat "$response_body" >&2; exit 1; }
 
 status=$(admin_status "$base_url/admin-api/content/article/$article_id/versions")
 [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
@@ -318,12 +333,44 @@ status=$(admin_status -X POST "$base_url/admin-api/content/article/$article_id/r
 [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
 status=$(request_status "$base_url/article/$article_id")
 [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+jq -e '.data.read == 0 and .data.like_count == 2' "$response_body" >/dev/null || { cat "$response_body" >&2; exit 1; }
 
 status=$(admin_status -X POST "$base_url/admin-api/content/article/$article_id/versions/$initial_version_id/restore")
 [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
 status=$(request_status "$base_url/article/$article_id")
 [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
 [ "$(jq -r '.data.title' "$response_body")" = "Integration optimistic lock" ] || { cat "$response_body" >&2; exit 1; }
+jq -e '.data.read == 0 and .data.like_count == 2' "$response_body" >/dev/null || { cat "$response_body" >&2; exit 1; }
+
+status=$(request_status "$base_url/api/sync/version")
+[ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+jq -e '.seq > 0 and .seq == .latest_seq and .seq == .versions.article' "$response_body" >/dev/null || { cat "$response_body" >&2; exit 1; }
+sync_since=$(jq -r '.seq' "$response_body")
+
+status=$(admin_status -H 'Content-Type: application/json' -d '{"title":"Integration album","class":"default"}' "$base_url/admin-api/albums")
+[ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+album_id=$(jq -er '.data.id' "$response_body")
+album_time=$(jq -er '.data.update_time' "$response_body")
+album_body=$(jq -c '{expected_version:.data.version,title:"Updated album",class:.data.class}' "$response_body")
+status=$(request_status -X POST "$base_url/album/$album_id/like")
+[ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+status=$(admin_status -X PUT -H 'Content-Type: application/json' -d "$album_body" "$base_url/admin-api/albums/$album_id")
+[ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+jq -e --arg before "$album_time" '.data.like_count == 1 and .data.update_time > $before and .data.title == "Updated album"' "$response_body" >/dev/null || { cat "$response_body" >&2; exit 1; }
+status=$(admin_status -X PUT -H 'Content-Type: application/json' -d "$album_body" "$base_url/admin-api/albums/$album_id")
+[ "$status" = 409 ] || { cat "$response_body" >&2; exit 1; }
+
+# Resume exactly as Rei does, using the last delivered event's sequence.
+for action in create update; do
+  status=$(request_status "$base_url/api/sync/changes?since=$sync_since&limit=1")
+  [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+  jq -e --arg action "$action" --arg id "$album_id" --argjson since "$sync_since" '
+    (.changes | length) == 1 and .changes[0].resource == "album" and .changes[0].ids == [$id]
+    and .changes[0].action == $action and .changes[0].seq > $since
+    and .has_more == ($action == "create") and .has_more == (.changes[0].seq < .latest_seq)
+  ' "$response_body" >/dev/null || { cat "$response_body" >&2; exit 1; }
+  sync_since=$(jq -r '.changes[0].seq' "$response_body")
+done
 
 status=$(admin_status "$base_url/admin-api/articles?page=1&size=20")
 [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
@@ -415,8 +462,22 @@ printf '%s\n' "$backup_filename" >> "$created_backups"
 actual_sha=$(if command -v sha256sum >/dev/null 2>&1; then sha256sum "$root_dir/backups/$backup_filename" | awk '{print $1}'; else shasum -a 256 "$root_dir/backups/$backup_filename" | awk '{print $1}'; fi)
 [ "$actual_sha" = "$backup_sha" ] || exit 1
 
+status=$(admin_status -H 'Content-Type: application/json' -d '{"title":"After snapshot","class":"default"}' "$base_url/admin-api/albums")
+[ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+after_snapshot_id=$(jq -er '.data.id' "$response_body")
+status=$(request_status "$base_url/api/sync/version")
+[ "$status" = 200 ] || exit 1
+before_restore_seq=$(jq -er '.seq' "$response_body")
+
 status=$(admin_status -H 'Content-Type: application/json' -d '{"confirm_overwrite":true}' "$base_url/admin-api/backups/$backup_filename/restore")
 [ "$status" = 200 ] || { cat "$response_body" >&2; exit 1; }
+status=$(request_status "$base_url/album/$after_snapshot_id")
+[ "$status" = 404 ] || { cat "$response_body" >&2; exit 1; }
+status=$(request_status "$base_url/api/sync/changes?since=$before_restore_seq")
+[ "$status" = 200 ] || exit 1
+jq -e --argjson before "$before_restore_seq" '
+  any(.changes[]; .seq > $before and .resource == "article" and .action == "restore")
+' "$response_body" >/dev/null || { cat "$response_body" >&2; exit 1; }
 status=$(admin_status "$base_url/admin-api/auth/me")
 [ "$status" = 401 ] || { cat "$response_body" >&2; exit 1; }
 status=$(request_status \

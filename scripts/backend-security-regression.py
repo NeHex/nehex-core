@@ -237,6 +237,9 @@ def run(base, jar_path, article_id):
         ]):
             item = comment(f"Marker identity regression {index}", api=public, headers=headers)
             require(item["is_admin"] is is_admin, "public identity used wrong token purpose")
+            require(item["email"] is None and item["ip"] is None, "private fields in public POST")
+            require(item["avatar_url"].startswith("https://cn.gravatar.com/avatar/"),
+                    "public avatar missing")
             wait_jobs(admin, item["id"], 1)
 
         hidden = comment("Hidden regression comment", status=0)["id"]
@@ -252,11 +255,42 @@ def run(base, jar_path, article_id):
                         visit(item.get("replies", []))
                 visit(rows)
                 require(all(item["status"] == 1 for item in flattened), "non-public status leaked")
+                require(all(item["email"] is None and item["ip"] is None for item in flattened),
+                        "private fields in public comment list")
                 require(hidden not in [item["id"] for item in flattened], "hidden comment leaked")
                 require(published in [item["id"] for item in flattened], "published comment missing")
             for status in (0, -1, 2):
                 public.request(url + f"&status={status}", expected=422)
         print("PASS: legacy/v1 public comment filtering, including cached reads")
+
+        current = comment("Edit after a like")
+        path = f"/admin-api/comments/{current['id']}"
+        liked = public.request(f"/comment/{current['id']}/like", "POST")["data"]
+        require(liked["email"] is None and liked["ip"] is None, "private fields in like response")
+        edit = {"expected_version": current["version"], "content": "Updated",
+                "website": "https://example.com"}
+        saved = admin.request(path, "PUT", edit)["data"]
+        require(saved["like_count"] == 1 and saved["email"] == "reader@example.com",
+                "editing lost a like or overwrote the omitted email")
+        admin.request(path, "PUT", edit, expected=409)
+        cleared = admin.request(path, "PUT", {
+            "expected_version": saved["version"], "email": None, "website": None,
+        })["data"]
+        require(cleared["email"] is None and cleared["website"] is None, "contacts not cleared")
+        friend = admin.request("/admin-api/friends", "POST", {
+            "title": "Test", "category": "default", "url": "https://friends.example.com/",
+            "status": "ok", "description": "test", "favicon": "https://example.com/test.png",
+        })["data"]
+        path = f"/admin-api/friends/{friend['id']}"
+        try:
+            saved = admin.request(path, "PUT", {"description": None})["data"]
+            require(saved["description"] is None and saved["favicon"] == friend["favicon"],
+                    "clearing description changed omitted favicon")
+            saved = admin.request(path, "PUT", {"favicon": None})["data"]
+            require(saved["favicon"] is None, "favicon not cleared")
+        finally:
+            admin.request(path, "DELETE")
+        print("PASS: private comment fields, edit conflicts, and clearing optional fields")
 
         for role in ("viewer", "editor", "moderator", "media_manager", "operator"):
             name = "regression-" + uuid.uuid4().hex[:16]

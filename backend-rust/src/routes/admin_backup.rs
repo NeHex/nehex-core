@@ -31,7 +31,7 @@ use crate::{
     state::AppState,
 };
 
-use super::admin_auth;
+use super::{admin_auth, admin_mail, sync_api};
 
 const BACKUP_ROOT_DIR: &str = "backups";
 const BACKUP_TMP_DIR: &str = ".tmp";
@@ -700,6 +700,9 @@ async fn restore_admin_backup_locked(
         }
 
         restore_database_snapshot(state, &snapshot_root).await?;
+        state.runtime_cache.clear().await;
+        admin_mail::invalidate_mail_settings_cache();
+        *state.admin_path_cache.write().await = None;
         restore_storage_snapshot(state, &snapshot_root).await?;
         let restored_accounts = sqlx::query_scalar::<_, String>(
             "SELECT account FROM admin_account WHERE enabled = TRUE",
@@ -712,7 +715,15 @@ async fn restore_admin_backup_locked(
         for account in restored_accounts {
             state.security_store.bump_account_version(&account).await?;
         }
-        state.runtime_cache.clear().await;
+        for resource in sync_api::KNOWN_RESOURCES {
+            sync_api::record_content_change_best_effort(
+                state,
+                resource,
+                "restore",
+                Vec::<i64>::new(),
+            )
+            .await;
+        }
 
         Ok::<(), AppError>(())
     }
@@ -876,14 +887,25 @@ async fn restore_database_snapshot(state: &AppState, snapshot_root: &StdPath) ->
         AppError::internal(format!("Failed to start restore transaction: {error}"))
     })?;
 
-    let truncate_sql = format!(
-        "TRUNCATE TABLE {} RESTART IDENTITY CASCADE",
-        existing_tables
-            .iter()
-            .map(|name| quote_ident(name))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let tables = existing_tables
+        .iter()
+        .map(|name| quote_ident(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Acquire the same locks TRUNCATE needs before reading the high-water mark.
+    // Browsers may have already consumed changes newer than the backup.
+    sqlx::query(&format!("LOCK TABLE {tables} IN ACCESS EXCLUSIVE MODE"))
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| AppError::internal(format!("Failed to lock snapshot tables: {error}")))?;
+    let previous_seq = sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(MAX(seq), 0)::bigint FROM content_change_log",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| AppError::internal(format!("Failed to read sync cursor: {error}")))?;
+
+    let truncate_sql = format!("TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE");
 
     sqlx::query(&truncate_sql)
         .execute(&mut *tx)
@@ -919,6 +941,9 @@ async fn restore_database_snapshot(state: &AppState, snapshot_root: &StdPath) ->
                 AppError::Unprocessable(format!("恢复表 `{table_name}` 失败: {error}"))
             })?;
 
+        if table_name == "content_change_log" {
+            continue;
+        }
         let sequence_column = if items.iter().any(|item| item.get("id").is_some()) {
             Some("id")
         } else if items.iter().any(|item| item.get("seq").is_some()) {
@@ -945,6 +970,20 @@ async fn restore_database_snapshot(state: &AppState, snapshot_root: &StdPath) ->
                 })?;
         }
     }
+
+    // Also handle older backups with an empty or absent change log.
+    sqlx::query(
+        r#"
+        SELECT setval(pg_get_serial_sequence('content_change_log', 'seq'),
+                      GREATEST(cursor, 1), cursor > 0)
+        FROM (SELECT GREATEST(COALESCE(MAX(seq), 0), $1::bigint) AS cursor
+              FROM content_change_log) AS restored
+        "#,
+    )
+    .bind(previous_seq)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| AppError::internal(format!("Failed to restore sync cursor: {error}")))?;
 
     sqlx::query(
         r#"

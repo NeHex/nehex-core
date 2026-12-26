@@ -19,14 +19,37 @@ use super::ws_content_updates::{self, ContentUpdateEvent};
 
 const MAX_SYNC_CHANGES_LIMIT: i64 = 500;
 const DEFAULT_SYNC_CHANGES_LIMIT: i64 = 200;
-const KNOWN_RESOURCES: &[&str] = &[
+pub(super) const KNOWN_RESOURCES: &[&str] = &[
     "article", "daily", "album", "project", "friend", "setting", "page", "movie", "comment",
 ];
 
 #[derive(Serialize)]
 pub struct SyncVersionResponse {
     latest_seq: i64,
+    seq: i64,
     versions: HashMap<String, i64>,
+}
+
+impl SyncVersionResponse {
+    fn from_rows(rows: Vec<(String, i64)>) -> Self {
+        // Compute both cursors from the same snapshot as the resource versions.
+        let mut latest_seq = 0;
+        let mut versions = HashMap::new();
+        for resource in KNOWN_RESOURCES {
+            versions.insert((*resource).to_string(), 0);
+        }
+        for (resource, version) in rows {
+            latest_seq = latest_seq.max(version);
+            if !resource.trim().is_empty() {
+                versions.insert(resource, version.max(0));
+            }
+        }
+        Self {
+            latest_seq,
+            seq: latest_seq,
+            versions,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -39,6 +62,20 @@ pub struct SyncChangesQuery {
 pub struct SyncChangesResponse {
     latest_seq: i64,
     changes: Vec<ContentUpdateEvent>,
+    has_more: bool,
+}
+
+impl SyncChangesResponse {
+    fn from_page(latest_seq: i64, mut changes: Vec<ContentUpdateEvent>, limit: usize) -> Self {
+        // Rei resumes after the last returned seq. Keep the lookahead for the next page.
+        let has_more = changes.len() > limit;
+        changes.truncate(limit);
+        Self {
+            latest_seq,
+            changes,
+            has_more,
+        }
+    }
 }
 
 pub fn router() -> Router<AppState> {
@@ -50,9 +87,7 @@ pub fn router() -> Router<AppState> {
 pub async fn get_sync_version(
     State(state): State<AppState>,
 ) -> AppResult<Json<SyncVersionResponse>> {
-    let latest_seq = query_latest_seq(&state).await?;
-
-    let rows = sqlx::query(
+    let rows = sqlx::query_as::<_, (String, i64)>(
         r#"
         SELECT resource, MAX(seq)::bigint AS version
         FROM content_change_log
@@ -63,24 +98,7 @@ pub async fn get_sync_version(
     .await
     .map_err(|error| AppError::internal(format!("Failed to query sync versions: {error}")))?;
 
-    let mut versions = HashMap::<String, i64>::new();
-    for resource in KNOWN_RESOURCES {
-        versions.insert((*resource).to_string(), 0);
-    }
-
-    for row in rows {
-        let resource = row.try_get::<String, _>("resource").unwrap_or_default();
-        if resource.trim().is_empty() {
-            continue;
-        }
-        let version = row.try_get::<i64, _>("version").unwrap_or(0);
-        versions.insert(resource, version.max(0));
-    }
-
-    Ok(Json(SyncVersionResponse {
-        latest_seq,
-        versions,
-    }))
+    Ok(Json(SyncVersionResponse::from_rows(rows)))
 }
 
 pub async fn get_sync_changes(
@@ -93,6 +111,16 @@ pub async fn get_sync_changes(
         .unwrap_or(DEFAULT_SYNC_CHANGES_LIMIT)
         .clamp(1, MAX_SYNC_CHANGES_LIMIT);
 
+    // Bound this page before reading it so concurrent appends cannot overtake latest_seq.
+    let latest_seq = query_latest_seq(&state).await?;
+    if since >= latest_seq {
+        return Ok(Json(SyncChangesResponse::from_page(
+            latest_seq,
+            vec![],
+            limit as usize,
+        )));
+    }
+
     let rows = sqlx::query(
         r#"
         SELECT
@@ -103,13 +131,14 @@ pub async fn get_sync_changes(
             ids::text AS ids_json,
             updated_at
         FROM content_change_log
-        WHERE seq > $1
+        WHERE seq > $1 AND seq <= $2
         ORDER BY seq ASC
-        LIMIT $2
+        LIMIT $3
         "#,
     )
     .bind(since)
-    .bind(limit)
+    .bind(latest_seq)
+    .bind(limit + 1)
     .fetch_all(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to query sync changes: {error}")))?;
@@ -119,12 +148,11 @@ pub async fn get_sync_changes(
         .map(map_row_to_event)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let latest_seq = query_latest_seq(&state).await?;
-
-    Ok(Json(SyncChangesResponse {
+    Ok(Json(SyncChangesResponse::from_page(
         latest_seq,
         changes,
-    }))
+        limit as usize,
+    )))
 }
 
 pub async fn record_content_change_best_effort<I, T>(
@@ -262,4 +290,57 @@ async fn query_latest_seq(state: &AppState) -> AppResult<i64> {
 fn format_utc_iso8601(value: NaiveDateTime) -> String {
     chrono::DateTime::<Utc>::from_naive_utc_and_offset(value, Utc)
         .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(seq: i64) -> ContentUpdateEvent {
+        ContentUpdateEvent {
+            seq,
+            event_type: "content.updated".into(),
+            resource: "article".into(),
+            action: "update".into(),
+            ids: vec!["1".into()],
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn version_exposes_the_same_cursor_to_rei_and_existing_clients() {
+        let version =
+            SyncVersionResponse::from_rows(vec![("article".into(), 42), ("daily".into(), 7)]);
+        let json = serde_json::to_value(version).unwrap();
+        assert_eq!(json["seq"], 42);
+        assert_eq!(json["latest_seq"], 42);
+        assert_eq!(json["versions"]["article"], 42);
+        assert_eq!(json["versions"]["daily"], 7);
+        assert_eq!(json["versions"]["comment"], 0);
+    }
+
+    #[test]
+    fn an_empty_log_starts_at_zero_without_another_page() {
+        let version = SyncVersionResponse::from_rows(vec![]);
+        assert_eq!(version.seq, 0);
+        assert_eq!(version.latest_seq, 0);
+        let page = SyncChangesResponse::from_page(0, vec![], 1);
+        assert!(!page.has_more);
+        assert!(page.changes.is_empty());
+    }
+
+    #[test]
+    fn sparse_sequences_resume_after_the_last_visible_event() {
+        let page = SyncChangesResponse::from_page(90, vec![event(3), event(50), event(90)], 2);
+        let json = serde_json::to_value(page).unwrap();
+        assert_eq!(json["latest_seq"], 90);
+        assert_eq!(json["has_more"], true);
+        assert!(json.get("next_since").is_none());
+        assert_eq!(json["changes"].as_array().unwrap().len(), 2);
+        assert_eq!(json["changes"][1]["seq"], 50);
+
+        let last = SyncChangesResponse::from_page(90, vec![event(90)], 1);
+        assert_eq!(last.changes[0].seq, 90);
+        assert!(!last.has_more);
+    }
 }

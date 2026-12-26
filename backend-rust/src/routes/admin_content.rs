@@ -179,8 +179,10 @@ pub struct ArticlePayload {
     ai_summary: Option<String>,
     #[serde(rename = "class")]
     class_name: String,
-    read: i64,
+    read: Option<i64>,
+    expected_read: Option<i64>,
     like_count: Option<i64>,
+    expected_like_count: Option<i64>,
     tag: Option<String>,
     top: i64,
     status: i64,
@@ -212,7 +214,8 @@ pub struct AlbumPayload {
     cover: Option<String>,
     #[serde(rename = "class")]
     class_name: String,
-    like_count: i64,
+    like_count: Option<i64>,
+    expected_like_count: Option<i64>,
     img_urls: Option<String>,
 }
 
@@ -268,7 +271,7 @@ pub async fn admin_list_articles(
         sqlx::query_as::<_, ArticleItem>(
             r#"
             SELECT
-                id::bigint AS id, xmin::text AS version,
+                id::bigint AS id, edit_revision::text AS version,
                 title,
                 "articleTopImage" AS article_top_image,
                 ai_summary,
@@ -311,7 +314,7 @@ pub async fn admin_get_article(
     let item = sqlx::query_as::<_, ArticleItem>(
         r#"
         SELECT
-            id::bigint AS id, xmin::text AS version,
+            id::bigint AS id, edit_revision::text AS version,
             title,
             "articleTopImage" AS article_top_image,
             ai_summary,
@@ -363,7 +366,7 @@ pub async fn admin_create_article(
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING
-            id::bigint AS id, xmin::text AS version,
+            id::bigint AS id, edit_revision::text AS version,
             title,
             "articleTopImage" AS article_top_image,
             ai_summary,
@@ -382,8 +385,8 @@ pub async fn admin_create_article(
     .bind(normalized.article_top_image)
     .bind(normalized.ai_summary)
     .bind(normalized.class_name)
-    .bind(normalized.read)
-    .bind(normalized.like_count)
+    .bind(normalized.read.unwrap_or_default())
+    .bind(normalized.like_count.unwrap_or_default())
     .bind(normalized.tag)
     .bind(normalized.top)
     .bind(normalized.status)
@@ -416,16 +419,19 @@ pub async fn admin_update_article(
             "articleTopImage" = $3,
             ai_summary = $4,
             class = $5,
-            read = $6,
-            like_count = $7,
+            read = COALESCE($6, read),
+            like_count = COALESCE($7, like_count),
             tag = $8,
             top = $9,
             status = $10,
             content = $11,
             "lastEditTime" = CURRENT_TIMESTAMP
-        WHERE id = $1 AND deleted_at IS NULL AND ($12::text IS NULL OR xmin::text = $12)
+        WHERE id = $1 AND deleted_at IS NULL
+          AND ($12::text IS NULL OR edit_revision::text = $12)
+          AND ($13::bigint IS NULL OR read = $13)
+          AND ($14::bigint IS NULL OR like_count = $14)
         RETURNING
-            id::bigint AS id, xmin::text AS version,
+            id::bigint AS id, edit_revision::text AS version,
             title,
             "articleTopImage" AS article_top_image,
             ai_summary,
@@ -452,10 +458,19 @@ pub async fn admin_update_article(
     .bind(normalized.status)
     .bind(normalized.content)
     .bind(expected_version.as_deref())
+    .bind(normalized.expected_read)
+    .bind(normalized.expected_like_count)
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to update article: {error}")))?
-    .ok_or_else(|| update_conflict_or_not_found("Article", expected_version.as_deref()))?;
+    .ok_or_else(|| {
+        update_conflict_or_not_found(
+            "Article",
+            expected_version.is_some()
+                || normalized.expected_read.is_some()
+                || normalized.expected_like_count.is_some(),
+        )
+    })?;
     invalidate_cache_key(&state, ARTICLES_CACHE_KEY).await;
     sync_api::record_content_change_best_effort(&state, "article", "update", vec![item.id]).await;
 
@@ -570,7 +585,7 @@ pub async fn admin_update_daily(
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to update daily: {error}")))?
-    .ok_or_else(|| update_conflict_or_not_found("Daily", expected_version.as_deref()))?;
+    .ok_or_else(|| update_conflict_or_not_found("Daily", expected_version.is_some()))?;
     let item = fetch_daily_item_by_id(&state, updated_id).await?;
     invalidate_cache_key(&state, DAILIES_CACHE_KEY).await;
     sync_api::record_content_change_best_effort(&state, "daily", "update", vec![item.id]).await;
@@ -620,7 +635,7 @@ pub async fn admin_create_album(
         INSERT INTO album (title, cover, class, like_count, img_urls)
         VALUES ($1, $2, $3, $4, $5)
         RETURNING
-            id::bigint AS id, xmin::text AS version,
+            id::bigint AS id, edit_revision::text AS version,
             title,
             cover,
             class AS class_name,
@@ -633,7 +648,7 @@ pub async fn admin_create_album(
     .bind(title)
     .bind(normalize_optional_text(payload.cover))
     .bind(class_name)
-    .bind(payload.like_count.max(0))
+    .bind(payload.like_count.unwrap_or_default().max(0))
     .bind(normalize_optional_text(payload.img_urls))
     .fetch_one(&state.db_pool)
     .await
@@ -654,7 +669,7 @@ pub async fn admin_list_albums(
     let data = sqlx::query_as::<_, AlbumItem>(
         r#"
         SELECT
-            id::bigint AS id, xmin::text AS version,
+            id::bigint AS id, edit_revision::text AS version,
             title,
             cover,
             class AS class_name,
@@ -689,10 +704,13 @@ pub async fn admin_update_album(
     let item = sqlx::query_as::<_, AlbumItem>(
         r#"
         UPDATE album
-        SET title = $2, cover = $3, class = $4, like_count = $5, img_urls = $6
-        WHERE id = $1 AND deleted_at IS NULL AND ($7::text IS NULL OR xmin::text = $7)
+        SET title = $2, cover = $3, class = $4, like_count = COALESCE($5, like_count),
+            img_urls = $6, update_time = CURRENT_TIMESTAMP
+        WHERE id = $1 AND deleted_at IS NULL
+          AND ($7::text IS NULL OR edit_revision::text = $7)
+          AND ($8::bigint IS NULL OR like_count = $8)
         RETURNING
-            id::bigint AS id, xmin::text AS version,
+            id::bigint AS id, edit_revision::text AS version,
             title,
             cover,
             class AS class_name,
@@ -706,13 +724,19 @@ pub async fn admin_update_album(
     .bind(title)
     .bind(normalize_optional_text(payload.cover))
     .bind(class_name)
-    .bind(payload.like_count.max(0))
+    .bind(payload.like_count.map(|v| v.max(0)))
     .bind(normalize_optional_text(payload.img_urls))
     .bind(expected_version.as_deref())
+    .bind(payload.expected_like_count)
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to update album: {error}")))?
-    .ok_or_else(|| update_conflict_or_not_found("Album", expected_version.as_deref()))?;
+    .ok_or_else(|| {
+        update_conflict_or_not_found(
+            "Album",
+            expected_version.is_some() || payload.expected_like_count.is_some(),
+        )
+    })?;
     invalidate_cache_key(&state, ALBUMS_CACHE_KEY).await;
     sync_api::record_content_change_best_effort(&state, "album", "update", vec![item.id]).await;
 
@@ -897,7 +921,7 @@ pub async fn admin_update_page(
     .fetch_optional(&state.db_pool)
     .await
     .map_err(map_unique_violation("Page key already exists"))?
-    .ok_or_else(|| update_conflict_or_not_found("Standalone page", expected_version.as_deref()))?;
+    .ok_or_else(|| update_conflict_or_not_found("Standalone page", expected_version.is_some()))?;
     invalidate_cache_key(&state, PAGES_CACHE_KEY).await;
     sync_api::record_content_change_best_effort(&state, "page", "update", vec![item.id]).await;
 
@@ -1083,7 +1107,7 @@ pub async fn admin_update_project(
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| AppError::internal(format!("Failed to update project: {error}")))?
-    .ok_or_else(|| update_conflict_or_not_found("Project", expected_version.as_deref()))?;
+    .ok_or_else(|| update_conflict_or_not_found("Project", expected_version.is_some()))?;
     invalidate_cache_key(&state, PROJECTS_CACHE_KEY).await;
     sync_api::record_content_change_best_effort(&state, "project", "update", vec![item.id]).await;
 
@@ -1223,8 +1247,10 @@ fn normalize_article_payload(payload: ArticlePayload) -> AppResult<ArticlePayloa
         article_top_image: normalize_optional_text(payload.article_top_image),
         ai_summary: normalize_optional_text(payload.ai_summary),
         class_name: normalize_required_text(payload.class_name, "class")?,
-        read: payload.read.max(0),
-        like_count: Some(payload.like_count.unwrap_or(0).max(0)),
+        read: payload.read.map(|v| v.max(0)),
+        expected_read: payload.expected_read,
+        like_count: payload.like_count.map(|v| v.max(0)),
+        expected_like_count: payload.expected_like_count,
         tag: normalize_optional_text(payload.tag),
         top: payload.top.max(0),
         status: normalize_status(payload.status),
@@ -1265,8 +1291,8 @@ fn normalize_project_payload(payload: ProjectPayload) -> AppResult<ProjectPayloa
     })
 }
 
-fn update_conflict_or_not_found(resource: &str, expected_version: Option<&str>) -> AppError {
-    if expected_version.is_some() {
+fn update_conflict_or_not_found(resource: &str, has_precondition: bool) -> AppError {
+    if has_precondition {
         AppError::Conflict(format!(
             "{resource} was modified by another request; reload before saving"
         ))
@@ -1326,7 +1352,7 @@ async fn fetch_album_item_by_id(state: &AppState, album_id: i64) -> AppResult<Al
     sqlx::query_as::<_, AlbumItem>(
         r#"
         SELECT
-            id::bigint AS id, xmin::text AS version,
+            id::bigint AS id, edit_revision::text AS version,
             title,
             cover,
             class AS class_name,

@@ -96,6 +96,6 @@ mod tests {
 
     #[test]
     fn embeds_latest_migration() {
-        assert!(latest_version() >= 202607220008);
+        assert!(latest_version() >= 202612270001);
     }
 }

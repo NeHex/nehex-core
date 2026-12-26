@@ -21,18 +21,11 @@ type AlbumDetailResponse = {
 }
 
 export type AlbumUpsertPayload = {
-  expected_version?: string
   title: string
   cover?: string | null
   class: string
   like_count: number
   img_urls?: string | null
-}
-
-const albumVersions = new Map<number, string>()
-const rememberAlbum = (item: AlbumItem) => {
-  if (item?.id && item.version) albumVersions.set(item.id, item.version)
-  return item
 }
 
 async function parseJson<T>(response: Response): Promise<T> {
@@ -49,7 +42,6 @@ export async function fetchAlbums(): Promise<AlbumItem[]> {
     throw new Error('Unexpected albums response format')
   }
 
-  payload.data.forEach(rememberAlbum)
   return payload.data
 }
 
@@ -63,7 +55,7 @@ export async function fetchAlbumById(albumId: number): Promise<AlbumItem> {
     throw new Error('Unexpected album detail response format')
   }
 
-  return rememberAlbum(payload.data)
+  return payload.data
 }
 
 export async function createAlbum(payload: AlbumUpsertPayload): Promise<AlbumItem> {
@@ -75,19 +67,24 @@ export async function createAlbum(payload: AlbumUpsertPayload): Promise<AlbumIte
   if (!result?.data) {
     throw new Error('Unexpected create album response format')
   }
-  return rememberAlbum(result.data)
+  return result.data
 }
 
-export async function updateAlbum(albumId: number, payload: AlbumUpsertPayload): Promise<AlbumItem> {
-  const response = await adminFetch(`/admin-api/albums/${albumId}`, {
+export async function updateAlbum(original: AlbumItem, payload: AlbumUpsertPayload): Promise<AlbumItem> {
+  const { like_count, ...fields } = payload
+  const response = await adminFetch(`/admin-api/albums/${original.id}`, {
     method: 'PUT',
-    body: JSON.stringify({ ...payload, expected_version: payload.expected_version || albumVersions.get(albumId) }),
+    body: JSON.stringify({
+      ...fields,
+      expected_version: original.version,
+      ...(like_count === original.like_count ? {} : { like_count, expected_like_count: original.like_count }),
+    }),
   })
   const result = await parseJson<AlbumDetailResponse>(response)
   if (!result?.data) {
     throw new Error('Unexpected update album response format')
   }
-  return rememberAlbum(result.data)
+  return result.data
 }
 
 export async function deleteAlbum(albumId: number): Promise<void> {

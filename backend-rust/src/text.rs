@@ -1,3 +1,5 @@
+use serde::{Deserialize, Deserializer};
+
 use crate::error::{AppError, AppResult};
 
 pub fn normalize_required_text(value: String, field_name: &str) -> AppResult<String> {
@@ -17,6 +19,18 @@ pub fn normalize_optional_text(value: Option<String>) -> Option<String> {
             Some(normalized)
         }
     })
+}
+
+/// With `#[serde(default)]`, omission leaves the outer option empty. A present
+/// null or blank string clears the field, and other strings replace it.
+pub(crate) fn deserialize_optional_text_update<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(Some(normalize_optional_text(value)))
 }
 
 pub fn normalize_optional_owned_text(value: String) -> Option<String> {

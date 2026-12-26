@@ -3,7 +3,7 @@
     <header class="editor-header">
       <div class="header-text">
         <h1>{{ isEditing ? '编辑文章' : '新增文章' }}</h1>
-        <p>Nehex Editor Ver1.3.1</p>
+        <p>Nehex Editor Ver{{ adminVersion }}</p>
       </div>
       <div class="header-actions">
         <v-btn
@@ -16,6 +16,7 @@
         <v-btn
           color="secondary"
           prepend-icon="mdi-file-document-edit-outline"
+          :disabled="!canSubmit"
           :loading="submitting && activeSubmitAction === 'draft'"
           variant="tonal"
           @click="submitDraft"
@@ -25,6 +26,7 @@
         <v-btn
           color="primary"
           prepend-icon="mdi-publish"
+          :disabled="!canSubmit"
           :loading="submitting && activeSubmitAction === 'publish'"
           @click="submitPublish"
         >
@@ -319,12 +321,13 @@
 
 <script lang="ts" setup>
 import MarkdownIt from 'markdown-it'
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, shallowRef } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   createArticle,
   fetchArticleById,
   updateArticle,
+  type ArticleItem,
   type ArticleUpsertPayload,
 } from '@/services/articles'
 import { useGlobalSnackbar } from '@/composables/useGlobalSnackbar'
@@ -340,6 +343,7 @@ const props = defineProps<{
   articleId?: number | null
 }>()
 
+const adminVersion = __NEHEX_ADMIN_VERSION__
 const router = useRouter()
 const markdown = new MarkdownIt({
   html: false,
@@ -407,6 +411,7 @@ const dragOver = ref(false)
 const dragDepth = ref(0)
 const markdownInputRef = ref<HTMLTextAreaElement | null>(null)
 const savedSnapshot = ref('')
+const savedArticle = shallowRef<ArticleItem | null>(null)
 
 const classOptions = ref<ArticleClassOption[]>(DEFAULT_CLASS_OPTIONS)
 const {
@@ -430,6 +435,8 @@ const editorForm = reactive<EditorForm>({
 })
 
 const isEditing = computed(() => Number.isFinite(props.articleId))
+const canSubmit = computed(() => !loading.value && !submitting.value
+  && (props.articleId === undefined || savedArticle.value?.id === props.articleId))
 
 const renderedMarkdown = computed(() => {
   const content = editorForm.content.trim()
@@ -831,17 +838,11 @@ function buildPayload(statusOverride?: 0 | 1): ArticleUpsertPayload | null {
   }
 }
 
-function fillEditorForm(article: {
-  title?: string | null
-  class?: string | null
-  tag?: string | null
-  articleTopImage?: string | null
-  aiSummary?: string | null
-  top?: number | null
-  read?: number | null
-  status?: number | null
-  content?: string | null
-}): void {
+function fillEditorForm(article: ArticleItem): void {
+  if (!article?.version?.trim() || !Number.isSafeInteger(article.read)
+    || (isEditing.value && article.id !== props.articleId)) {
+    throw new Error('文章详情数据不完整，请重新加载')
+  }
   editorForm.title = article.title?.trim() || ''
   const className = article.class?.trim() || classOptions.value[0]?.value || 'default'
   ensureClassOption(className)
@@ -850,10 +851,11 @@ function fillEditorForm(article: {
   editorForm.articleTopImage = article.articleTopImage?.trim() || ''
   editorForm.aiSummary = article.aiSummary?.trim() || ''
   editorForm.top = Number.isFinite(article.top) ? Number(article.top) : 0
-  editorForm.read = Number.isFinite(article.read) ? Number(article.read) : 0
+  editorForm.read = article.read
   const rawStatus = Number(article.status)
   editorForm.status = Number.isFinite(rawStatus) ? normalizeStatus(rawStatus) : 1
   editorForm.content = article.content || ''
+  savedArticle.value = article
 }
 
 async function generateAiSummaryText(): Promise<void> {
@@ -916,6 +918,7 @@ async function submitEditor(
   stayOnPage = false,
   action: 'draft' | 'publish' = 'publish',
 ): Promise<void> {
+  if (!canSubmit.value) return
   successMessage.value = ''
   errorMessage.value = ''
 
@@ -928,8 +931,8 @@ async function submitEditor(
   submitting.value = true
 
   try {
-    const saved = isEditing.value && props.articleId
-      ? await updateArticle(props.articleId, payload)
+    const saved = savedArticle.value
+      ? await updateArticle(savedArticle.value, payload)
       : await createArticle(payload)
 
     fillEditorForm(saved)

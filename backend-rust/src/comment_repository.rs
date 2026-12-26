@@ -11,12 +11,11 @@ pub struct CommentRow {
     pub target_id: i64,
     pub content: String,
     pub nickname: String,
-    pub email: Option<String>,
+    pub avatar_hash: Option<String>,
     pub website: Option<String>,
     pub like_count: i64,
     pub status: i64,
     pub is_admin: i64,
-    pub ip: Option<String>,
     pub create_time: NaiveDateTime,
     pub update_time: NaiveDateTime,
 }
@@ -40,12 +39,11 @@ const COMMENT_COLUMNS: &str = r#"
     target_id::bigint AS target_id,
     content,
     nickname,
-    email,
+    md5(NULLIF(lower(btrim(email)), '')) AS avatar_hash,
     website,
     like_count::bigint AS like_count,
     status::bigint AS status,
     is_admin::bigint AS is_admin,
-    ip,
     create_time,
     update_time
 "#;

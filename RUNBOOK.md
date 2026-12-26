@@ -16,6 +16,14 @@
 5. Deploy the new image and wait for `/health/ready`.
 6. Check `/metrics` with the metrics bearer token and confirm 5xx, DB pool, Redis fallback, WebSocket, and backup counters are normal.
 
+### Upgrading to 1.3.2
+
+- Run migration `202612270001` before starting the new binary. The Docker image runs it automatically. Deploy the bundled admin UI together with the API. Save any open drafts before upgrading and reload existing editor tabs afterwards.
+- Treat article, album and comment `version` values as opaque strings. Send the version loaded by the editor as `expected_version`. Visitor interactions leave the edit version unchanged. A stale edit returns HTTP 409.
+- Omit unchanged `read` and `like_count` fields on update. For a deliberate counter correction, send the new number and its original value in `expected_read` or `expected_like_count`. A mismatch returns HTTP 409. Restoring an individual content version preserves current counters.
+- Public comments return `null` for `email` and `ip`. Themes can use `avatar_url` for the Gravatar image. In comment and friend updates, omit optional contact, description or icon fields to preserve them, or send `null` to clear them.
+- Both `seq` and `latest_seq` identify the current sync cursor on `/api/sync/version`. When `/api/sync/changes` returns `has_more`, continue with the last delivered event's `seq` as `since`. A backup restore advances the cursor and emits resource refresh events.
+
 ## Authentication And Read Permissions
 
 - Management authentication accepts only signed `type=admin_session` tokens with the configured client ID, a valid expiry, a non-empty account/JTI, and current revocation/account state. `admin_public_marker` is only for public author identification; it cannot be used as a management Bearer token or session cookie.

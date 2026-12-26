@@ -13,7 +13,10 @@ use url::Url;
 use crate::{
     error::{AppError, AppResult},
     state::AppState,
-    text::{normalize_optional_text, normalize_required_text, truncate_text},
+    text::{
+        deserialize_optional_text_update, normalize_optional_text, normalize_required_text,
+        truncate_text,
+    },
 };
 
 use super::{admin_auth, sync_api};
@@ -123,9 +126,11 @@ pub struct AdminFriendCreatePayload {
 pub struct AdminFriendUpdatePayload {
     expected_version: Option<String>,
     title: Option<String>,
-    description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_text_update")]
+    description: Option<Option<String>>,
     category: Option<String>,
-    favicon: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_text_update")]
+    favicon: Option<Option<String>>,
     url: Option<String>,
     status: Option<String>,
 }
@@ -404,11 +409,7 @@ pub async fn admin_update_friend(
         .map(|value| normalize_required_text(value, "category"))
         .transpose()?
         .unwrap_or(current.category);
-    let next_favicon = if let Some(favicon) = payload.favicon {
-        normalize_http_url(&favicon, "favicon", true)?
-    } else {
-        current.favicon
-    };
+    let next_favicon = resolve_favicon_update(payload.favicon, current.favicon)?;
     let next_url = if let Some(url) = payload.url {
         normalize_http_url(&url, "url", false)?
             .ok_or_else(|| AppError::Unprocessable("url cannot be empty".to_string()))?
@@ -420,10 +421,7 @@ pub async fn admin_update_friend(
     } else {
         current.status
     };
-    let next_description = payload
-        .description
-        .map(|value| normalize_optional_text(Some(value)))
-        .unwrap_or(current.description);
+    let next_description = payload.description.unwrap_or(current.description);
 
     if next_url != current_url {
         let duplicate = sqlx::query_scalar::<_, i64>(
@@ -828,6 +826,17 @@ fn normalize_friend_apply_status(value: String) -> AppResult<String> {
     }
 }
 
+fn resolve_favicon_update(
+    update: Option<Option<String>>,
+    current: Option<String>,
+) -> AppResult<Option<String>> {
+    match update {
+        None => Ok(current),
+        Some(None) => Ok(None),
+        Some(Some(value)) => normalize_http_url(&value, "favicon", true),
+    }
+}
+
 fn normalize_http_url(
     value: &str,
     field_name: &str,
@@ -1005,4 +1014,48 @@ async fn upsert_setting<'a>(
     .map_err(|error| AppError::internal(format!("Failed to insert setting `{key}`: {error}")))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AdminFriendUpdatePayload, resolve_favicon_update};
+
+    #[test]
+    fn friend_updates_distinguish_omission_clear_and_replace() {
+        let current = Some("https://example.com/old.png".to_string());
+        let omitted: AdminFriendUpdatePayload = serde_json::from_str(r#"{"title":"New"}"#).unwrap();
+        assert_eq!(omitted.description, None);
+        assert_eq!(
+            resolve_favicon_update(omitted.favicon, current.clone()).unwrap(),
+            current
+        );
+
+        for json in [
+            r#"{"description":null,"favicon":null}"#,
+            r#"{"description":"  ","favicon":""}"#,
+        ] {
+            let clear: AdminFriendUpdatePayload = serde_json::from_str(json).unwrap();
+            assert_eq!(clear.description, Some(None));
+            assert_eq!(
+                resolve_favicon_update(clear.favicon, current.clone()).unwrap(),
+                None
+            );
+        }
+
+        let update: AdminFriendUpdatePayload = serde_json::from_str(
+            r#"{"description":" New description ","favicon":" example.com/icon.png "}"#,
+        )
+        .unwrap();
+        assert_eq!(update.description, Some(Some("New description".into())));
+        assert_eq!(
+            resolve_favicon_update(update.favicon, current)
+                .unwrap()
+                .as_deref(),
+            Some("https://example.com/icon.png")
+        );
+
+        let invalid: AdminFriendUpdatePayload =
+            serde_json::from_str(r#"{"favicon":"ftp://example.com/icon.png"}"#).unwrap();
+        assert!(resolve_favicon_update(invalid.favicon, None).is_err());
+    }
 }

@@ -11,7 +11,7 @@ use crate::{
     error::{AppError, AppResult},
     routes::comment_targets,
     state::AppState,
-    text::{normalize_optional_text, normalize_required_text},
+    text::{deserialize_optional_text_update, normalize_optional_text, normalize_required_text},
 };
 
 use super::{admin_auth, admin_mail, sync_api};
@@ -78,8 +78,10 @@ pub struct AdminCommentUpdatePayload {
     parent_id: Option<i64>,
     content: Option<String>,
     nickname: Option<String>,
-    email: Option<String>,
-    website: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_text_update")]
+    email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_text_update")]
+    website: Option<Option<String>>,
     status: Option<i64>,
 }
 
@@ -113,7 +115,7 @@ pub async fn admin_create_comment(
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1)
         RETURNING
             id::bigint AS id,
-            xmin::text AS version,
+            edit_revision::text AS version,
             parent_id::bigint AS parent_id,
             target_type,
             target_id::bigint AS target_id,
@@ -206,7 +208,7 @@ pub async fn admin_list_comments(
             r#"
             SELECT
                 id::bigint AS id,
-                xmin::text AS version,
+                edit_revision::text AS version,
                 parent_id::bigint AS parent_id,
                 target_type,
                 target_id::bigint AS target_id,
@@ -234,7 +236,7 @@ pub async fn admin_list_comments(
             r#"
             SELECT
                 id::bigint AS id,
-                xmin::text AS version,
+                edit_revision::text AS version,
                 parent_id::bigint AS parent_id,
                 target_type,
                 target_id::bigint AS target_id,
@@ -287,7 +289,7 @@ pub async fn admin_update_comment(
         r#"
         SELECT
             id::bigint AS id,
-            xmin::text AS version,
+            edit_revision::text AS version,
             parent_id::bigint AS parent_id,
             target_type,
             target_id::bigint AS target_id,
@@ -323,10 +325,10 @@ pub async fn admin_update_comment(
             status = $7,
             update_time = CURRENT_TIMESTAMP
         WHERE id = $1
-          AND ($8::text IS NULL OR xmin::text = $8)
+          AND ($8::text IS NULL OR edit_revision::text = $8)
         RETURNING
             id::bigint AS id,
-            xmin::text AS version,
+            edit_revision::text AS version,
             parent_id::bigint AS parent_id,
             target_type,
             target_id::bigint AS target_id,
@@ -357,11 +359,8 @@ pub async fn admin_update_comment(
             .transpose()?
             .unwrap_or(current.nickname),
     )
-    .bind(normalize_update_optional_text(payload.email, current.email))
-    .bind(normalize_update_optional_text(
-        payload.website,
-        current.website,
-    ))
+    .bind(payload.email.unwrap_or(current.email))
+    .bind(payload.website.unwrap_or(current.website))
     .bind(
         payload
             .status
@@ -435,13 +434,6 @@ pub async fn admin_delete_comment(
     }))
 }
 
-fn normalize_update_optional_text(next: Option<String>, current: Option<String>) -> Option<String> {
-    match next {
-        Some(value) => normalize_optional_text(Some(value)),
-        None => current,
-    }
-}
-
 fn with_empty_replies(mut item: CommentItem) -> CommentItem {
     item.replies = Vec::new();
     item
@@ -460,4 +452,33 @@ async fn record_comment_sync_event(
 ) {
     let token = comment_targets::build_comment_sync_token(target_type, target_id);
     sync_api::record_content_change_best_effort(state, "comment", action, vec![token]).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdminCommentUpdatePayload;
+
+    #[test]
+    fn comment_contact_updates_distinguish_omission_clear_and_replace() {
+        let omitted: AdminCommentUpdatePayload = serde_json::from_str(r#"{"status":1}"#).unwrap();
+        assert_eq!(omitted.email, None);
+        assert_eq!(omitted.website, None);
+
+        for json in [
+            r#"{"email":null,"website":null}"#,
+            r#"{"email":"","website":"  "}"#,
+        ] {
+            let clear: AdminCommentUpdatePayload = serde_json::from_str(json).unwrap();
+            assert_eq!(clear.email, Some(None));
+            assert_eq!(clear.website, Some(None));
+        }
+
+        let update: AdminCommentUpdatePayload = serde_json::from_str(
+            r#"{"email":" user@example.com ","website":" https://example.com "}"#,
+        )
+        .unwrap();
+        assert_eq!(update.email, Some(Some("user@example.com".into())));
+        assert_eq!(update.website, Some(Some("https://example.com".into())));
+        assert!(serde_json::from_str::<AdminCommentUpdatePayload>(r#"{"email":false}"#).is_err());
+    }
 }

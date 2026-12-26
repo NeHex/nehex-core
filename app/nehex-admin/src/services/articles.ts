@@ -31,7 +31,6 @@ type ArticleDetailResponse = {
 }
 
 export type ArticleUpsertPayload = {
-  expected_version?: string
   title: string
   articleTopImage?: string | null
   aiSummary?: string | null
@@ -42,13 +41,6 @@ export type ArticleUpsertPayload = {
   top: number
   status: number
   content?: string | null
-}
-
-const articleVersions = new Map<number, string>()
-
-function rememberArticle(item: ArticleItem): ArticleItem {
-  if (item?.id && item.version) articleVersions.set(item.id, item.version)
-  return item
 }
 
 export type ArticleListResult = {
@@ -110,7 +102,7 @@ export async function fetchArticleById(articleId: number): Promise<ArticleItem> 
     throw new Error('Unexpected article detail response format')
   }
 
-  return rememberArticle(payload.data)
+  return payload.data
 }
 
 export async function createArticle(payload: ArticleUpsertPayload): Promise<ArticleItem> {
@@ -119,16 +111,21 @@ export async function createArticle(payload: ArticleUpsertPayload): Promise<Arti
     body: JSON.stringify(payload),
   })
   const result = await parseJson<ArticleDetailResponse>(response)
-  return rememberArticle(result.data)
+  return result.data
 }
 
-export async function updateArticle(articleId: number, payload: ArticleUpsertPayload): Promise<ArticleItem> {
-  const response = await adminFetch(`/admin-api/articles/${articleId}`, {
+export async function updateArticle(original: ArticleItem, payload: ArticleUpsertPayload): Promise<ArticleItem> {
+  const { read, ...fields } = payload
+  const response = await adminFetch(`/admin-api/articles/${original.id}`, {
     method: 'PUT',
-    body: JSON.stringify({ ...payload, expected_version: payload.expected_version || articleVersions.get(articleId) }),
+    body: JSON.stringify({
+      ...fields,
+      expected_version: original.version,
+      ...(read === original.read ? {} : { read, expected_read: original.read }),
+    }),
   })
   const result = await parseJson<ArticleDetailResponse>(response)
-  return rememberArticle(result.data)
+  return result.data
 }
 
 export async function deleteArticle(articleId: number): Promise<void> {

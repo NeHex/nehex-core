@@ -389,7 +389,7 @@ fn version_restore_sql(resource: ContentResource) -> &'static str {
             r#"
             UPDATE article t SET
                 title = r.title, "articleTopImage" = r."articleTopImage", ai_summary = r.ai_summary,
-                class = r.class, read = r.read, like_count = r.like_count, create_time = r.create_time,
+                class = r.class, create_time = r.create_time,
                 "lastEditTime" = r."lastEditTime", tag = r.tag, top = r.top, status = r.status,
                 content = r.content, scheduled_publish_at = r.scheduled_publish_at,
                 deleted_at = r.deleted_at, deleted_by = r.deleted_by
@@ -409,7 +409,7 @@ fn version_restore_sql(resource: ContentResource) -> &'static str {
         "album" => {
             r#"
             UPDATE album t SET
-                title = r.title, cover = r.cover, class = r.class, like_count = r.like_count,
+                title = r.title, cover = r.cover, class = r.class,
                 img_urls = r.img_urls, create_time = r.create_time, update_time = r.update_time,
                 status = r.status, scheduled_publish_at = r.scheduled_publish_at,
                 deleted_at = r.deleted_at, deleted_by = r.deleted_by

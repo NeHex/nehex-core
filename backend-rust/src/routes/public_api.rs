@@ -1574,12 +1574,17 @@ struct CommentItem {
     target_id: i64,
     content: String,
     nickname: String,
-    email: Option<String>,
+    // Keep nullable fields for older themes. Discard private values even
+    // when reading nested replies cached by an earlier release.
+    #[serde(skip_deserializing)]
+    email: (),
+    #[serde(skip_deserializing)]
+    ip: (),
+    avatar_url: Option<String>,
     website: Option<String>,
     like_count: i64,
     status: i64,
     is_admin: bool,
-    ip: Option<String>,
     create_time: NaiveDateTime,
     update_time: NaiveDateTime,
     replies: Vec<CommentItem>,
@@ -1700,7 +1705,7 @@ async fn post_comment(
         target_type: row.target_type.clone(),
         target_id: row.target_id,
         nickname: row.nickname.clone(),
-        email: row.email.clone(),
+        email: normalized.email,
         content: row.content.clone(),
         create_time: row.create_time,
     };
@@ -1767,12 +1772,15 @@ fn map_comment_item(row: CommentRow) -> CommentItem {
         target_id: row.target_id,
         content: row.content,
         nickname: row.nickname,
-        email: row.email,
+        email: (),
+        ip: (),
+        avatar_url: row
+            .avatar_hash
+            .map(|hash| format!("https://cn.gravatar.com/avatar/{hash}?s=96&d=404")),
         website: row.website,
         like_count: row.like_count,
         status: row.status,
         is_admin: row.is_admin > 0,
-        ip: row.ip,
         create_time: row.create_time,
         update_time: row.update_time,
         replies: Vec::new(),
@@ -2301,6 +2309,26 @@ mod tests {
         let cookie = format_liked_cookie_value(ARTICLE_LIKE_COOKIE_KEY, &[3, 2, 4]);
         assert!(cookie.starts_with("article_liked_ids=3,2,4;"));
         assert!(cookie.contains("SameSite=Lax"));
+    }
+
+    #[test]
+    fn legacy_cached_comments_cannot_republish_private_fields() {
+        let mut cached = serde_json::json!({
+            "id": 1, "parent_id": 0, "target_type": "article", "target_id": 4,
+            "content": "hello", "nickname": "Reader", "website": null,
+            "email": "private@example.com", "ip": "192.0.2.1", "like_count": 0,
+            "status": 1, "is_admin": false, "create_time": "2026-01-01T00:00:00",
+            "update_time": "2026-01-01T00:00:00", "replies": [],
+        });
+        let reply = cached.clone();
+        cached["replies"] = serde_json::json!([reply]);
+        let item: super::CommentItem = serde_json::from_value(cached).unwrap();
+        let public = serde_json::to_value(item).unwrap();
+        for row in [&public, &public["replies"][0]] {
+            assert!(row["email"].is_null());
+            assert!(row["ip"].is_null());
+            assert_eq!(row["nickname"], "Reader");
+        }
     }
 
     #[test]

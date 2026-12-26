@@ -12,6 +12,7 @@
         <v-btn
           color="primary"
           prepend-icon="mdi-content-save-outline"
+          :disabled="!canSubmit"
           :loading="submitting"
           @click="submitEditor"
         >
@@ -152,7 +153,7 @@
 </template>
 
 <script lang="ts" setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
 import { useRouter } from 'vue-router'
 import UnsavedChangesLeaveDialog from '@/components/common/UnsavedChangesLeaveDialog.vue'
 import { useGlobalSnackbar } from '@/composables/useGlobalSnackbar'
@@ -163,6 +164,7 @@ import {
   joinAlbumImageUrls,
   parseAlbumImageUrls,
   updateAlbum,
+  type AlbumItem,
   type AlbumUpsertPayload,
 } from '@/services/albums'
 import { uploadMarkdownImage } from '@/services/storage'
@@ -204,6 +206,7 @@ const imageUrlsText = ref('')
 const draggingPreviewIndex = ref<number | null>(null)
 const hoverPreviewIndex = ref<number | null>(null)
 const savedSnapshot = ref('')
+const savedAlbum = shallowRef<AlbumItem | null>(null)
 
 const editorForm = reactive<EditorForm>({
   title: '',
@@ -213,6 +216,8 @@ const editorForm = reactive<EditorForm>({
 })
 
 const isEditing = computed(() => Number.isFinite(props.albumId))
+const canSubmit = computed(() => !loading.value && !submitting.value
+  && (props.albumId === undefined || savedAlbum.value?.id === props.albumId))
 const previewImages = computed(() => parseAlbumImageUrls(imageUrlsText.value))
 const hasUnsavedChanges = computed(() => serializeSnapshot(buildEditorSnapshot()) !== savedSnapshot.value)
 const {
@@ -286,20 +291,19 @@ function buildPayload(): AlbumUpsertPayload | null {
   }
 }
 
-function fillEditorForm(album: {
-  title?: string | null
-  class?: string | null
-  cover?: string | null
-  like_count?: number | null
-  img_urls?: string | null
-}): void {
+function fillEditorForm(album: AlbumItem): void {
+  if (!album?.version?.trim() || !Number.isSafeInteger(album.like_count)
+    || (isEditing.value && album.id !== props.albumId)) {
+    throw new Error('相册详情数据不完整，请重新加载')
+  }
   editorForm.title = album.title?.trim() || ''
   editorForm.className = album.class?.trim() || 'default'
   editorForm.cover = album.cover?.trim() || ''
-  editorForm.likeCount = Number.isFinite(album.like_count) ? Number(album.like_count) : 0
+  editorForm.likeCount = album.like_count
 
   const parsed = parseAlbumImageUrls(album.img_urls)
   imageUrlsText.value = joinAlbumImageUrls(parsed) || ''
+  savedAlbum.value = album
 }
 
 function pickClipboardImages(event: ClipboardEvent): File[] {
@@ -472,6 +476,7 @@ async function loadAlbumDetail(): Promise<void> {
 }
 
 async function submitEditor(): Promise<void> {
+  if (!canSubmit.value) return
   errorMessage.value = ''
 
   const payload = buildPayload()
@@ -481,11 +486,10 @@ async function submitEditor(): Promise<void> {
 
   submitting.value = true
   try {
-    if (isEditing.value && props.albumId) {
-      await updateAlbum(props.albumId, payload)
-    } else {
-      await createAlbum(payload)
-    }
+    const saved = savedAlbum.value
+      ? await updateAlbum(savedAlbum.value, payload)
+      : await createAlbum(payload)
+    fillEditorForm(saved)
     syncSavedSnapshot()
     showGlobalSuccess('相册发布成功')
     await router.push('/albums')
